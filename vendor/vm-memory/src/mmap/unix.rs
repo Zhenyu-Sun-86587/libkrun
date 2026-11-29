@@ -15,7 +15,7 @@ use std::os::unix::io::AsRawFd;
 use std::ptr::null_mut;
 use std::result;
 
-use crate::bitmap::{Bitmap, NewBitmap, BS};
+use crate::bitmap::{Bitmap, DefaultBitmap, NewBitmap, BS};
 use crate::guest_memory::FileOffset;
 use crate::volatile_memory::{self, VolatileMemory, VolatileSlice};
 
@@ -46,7 +46,7 @@ pub type Result<T> = result::Result<T, Error>;
 
 /// A factory struct to build `MmapRegion` objects.
 #[derive(Debug)]
-pub struct MmapRegionBuilder<B = ()> {
+pub struct MmapRegionBuilder<B = DefaultBitmap> {
     size: usize,
     prot: i32,
     flags: i32,
@@ -212,7 +212,7 @@ impl<B: Bitmap> MmapRegionBuilder<B> {
 /// physical memory may be mapped into the current process due to the limited virtual address
 /// space size of the process.
 #[derive(Debug)]
-pub struct MmapRegion<B = ()> {
+pub struct MmapRegion<B = DefaultBitmap> {
     addr: *mut u8,
     size: usize,
     bitmap: B,

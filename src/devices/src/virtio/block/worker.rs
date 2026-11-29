@@ -27,7 +27,9 @@ use utils::eventfd::EventFd;
 use utils::windows::AsRawFd;
 use virtio_bindings::virtio_blk::*;
 #[cfg(target_os = "linux")]
-use vm_memory::VolatileSlice;
+use crate::virtio::{GuestVolatileSlice, mark_guest_range_dirty};
+#[cfg(target_os = "linux")]
+use vm_memory::GuestAddress;
 use vm_memory::{ByteValued, GuestMemoryMmap};
 
 #[allow(dead_code)]
@@ -175,6 +177,7 @@ enum AsyncReadDestination {
     Guest {
         mem: GuestMemoryMmap,
         iovecs: Box<[libc::iovec]>,
+        dirty_ranges: Vec<(GuestAddress, usize)>,
     },
     #[cfg(test)]
     Owned(Vec<u8>),
@@ -192,8 +195,9 @@ struct AsyncCompletion {
 #[cfg(target_os = "linux")]
 enum PendingBuffer {
     Guest {
-        _mem: GuestMemoryMmap,
+        mem: GuestMemoryMmap,
         _iovecs: Box<[libc::iovec]>,
+        dirty_ranges: Vec<(GuestAddress, usize)>,
     },
     #[cfg(test)]
     Owned {
@@ -251,13 +255,18 @@ impl AsyncIo {
 
     fn submit_read(&mut self, job: AsyncJob) -> io::Result<()> {
         let (buffer, iovec_ptr, iovec_len) = match job.destination {
-            AsyncReadDestination::Guest { mem, iovecs } => {
+            AsyncReadDestination::Guest {
+                mem,
+                iovecs,
+                dirty_ranges,
+            } => {
                 let ptr = iovecs.as_ptr();
                 let len = iovecs.len() as u32;
                 (
                     PendingBuffer::Guest {
-                        _mem: mem,
+                        mem,
                         _iovecs: iovecs,
+                        dirty_ranges,
                     },
                     ptr,
                     len,
@@ -317,6 +326,20 @@ impl AsyncIo {
             .completion()
             .filter_map(|entry| {
                 let request = self.pending.remove(&entry.user_data())?;
+                match &request._buffer {
+                    PendingBuffer::Guest {
+                        mem, dirty_ranges, ..
+                    } => {
+                        // Mark all target guest ranges dirty strictly after the kernel
+                        // io_uring CQE completes (including short/failed reads where
+                        // partial DMA writes may have occurred).
+                        for &(addr, len) in dirty_ranges {
+                            mark_guest_range_dirty(mem, addr, len);
+                        }
+                    }
+                    #[cfg(test)]
+                    PendingBuffer::Owned { .. } => {}
+                }
                 #[cfg(test)]
                 let owned_data = match request._buffer {
                     PendingBuffer::Owned { _data, .. } => Some(_data),
@@ -357,7 +380,7 @@ impl AsyncIo {
 }
 
 #[cfg(target_os = "linux")]
-fn guest_iovecs(slices: Vec<VolatileSlice<'_>>) -> Box<[libc::iovec]> {
+fn guest_iovecs(slices: Vec<GuestVolatileSlice<'_>>) -> Box<[libc::iovec]> {
     slices
         .iter()
         .map(|slice| libc::iovec {
@@ -365,6 +388,25 @@ fn guest_iovecs(slices: Vec<VolatileSlice<'_>>) -> Box<[libc::iovec]> {
             iov_len: slice.len(),
         })
         .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn writable_guest_ranges(
+    head: &crate::virtio::queue::DescriptorChain<'_>,
+    mut remaining: usize,
+) -> Vec<(GuestAddress, usize)> {
+    let mut ranges = Vec::new();
+    for desc in head.clone().into_iter().filter(|d| d.is_write_only()) {
+        if remaining == 0 {
+            break;
+        }
+        let len = (desc.len as usize).min(remaining);
+        if len > 0 {
+            ranges.push((desc.addr, len));
+            remaining -= len;
+        }
+    }
+    ranges
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1076,6 +1118,7 @@ impl BlockWorker {
                         destination: AsyncReadDestination::Guest {
                             mem: mem.clone(),
                             iovecs: guest_iovecs(writer.remaining_volatile_slices()),
+                            dirty_ranges: writable_guest_ranges(&head, data_len),
                         },
                         offset,
                         bytes: data_len,
@@ -1462,6 +1505,62 @@ mod tests {
         assert!(!disk.supports_async_io());
         std::fs::remove_file(overlay).unwrap();
     }
+
+    #[test]
+    fn async_io_guest_read_marks_tracked_bitmap_dirty() {
+        use vm_memory::GuestMemory;
+        let backing = utils::tempfile::TempFile::new().unwrap();
+        backing.as_file().set_len(64 * 1024).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(backing.as_file(), &[0x5C; 4096], 4096).unwrap();
+
+        let (disk, _) = super::super::device::open_disk_format(
+            backing.as_path().to_str().unwrap(),
+            super::super::ImageType::Raw,
+            true,
+            false,
+            false,
+            BlockIoEngine::Async,
+            Some(
+                super::super::prepare_async_io(backing.as_path().to_str().unwrap(), true).unwrap(),
+            ),
+        )
+        .unwrap();
+        let mut io = disk.take_async_io().unwrap();
+        let mem: GuestMemoryMmap =
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 64 * 1024)]).unwrap();
+        let region: &vm_memory::GuestRegionMmap = mem.iter().next().unwrap();
+        region.region_bitmap().enable_and_reset();
+
+        let target_gpa = GuestAddress(3 * 4096);
+        let slice = mem.get_slice(target_gpa, 4096).unwrap();
+        io.submit_read(AsyncJob {
+            head_index: 0,
+            destination: AsyncReadDestination::Guest {
+                mem: mem.clone(),
+                iovecs: guest_iovecs(vec![slice]),
+                dirty_ranges: vec![(target_gpa, 4096)],
+            },
+            offset: 4096,
+            bytes: 4096,
+        })
+        .unwrap();
+        io.submit().unwrap();
+        let completions = io.wait_all().unwrap();
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].result.as_ref().unwrap(), &4096);
+
+        let mut readback = [0u8; 4096];
+        vm_memory::Bytes::read_slice(&mem, &mut readback, target_gpa).unwrap();
+        assert_eq!(readback, [0x5C; 4096]);
+
+        let bm = region.region_bitmap().get_and_reset();
+        assert_eq!(
+            bm[0],
+            1u64 << 3,
+            "io_uring CQE completion must mark target guest page dirty"
+        );
+        region.region_bitmap().disable_and_reset();
+    }
 }
 
 /// Opt-in per-request-type accounting (`SMOLVM_BLK_STATS=<dir>`): count, total
@@ -1537,6 +1636,7 @@ mod blk_stats {
 #[cfg(not(target_os = "windows"))]
 mod read_lanes {
     use super::{RequestHeader, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK};
+    use crate::virtio::GuestVolatileSlice;
     use crate::virtio::block::device::DiskBackend;
     use crate::virtio::descriptor_utils::Writer;
     use crate::virtio::file_traits::FileReadWriteAtVolatile;
@@ -1546,7 +1646,6 @@ mod read_lanes {
     use std::sync::Arc;
     use std::sync::mpsc::{Receiver, Sender, channel};
     use utils::eventfd::{EFD_NONBLOCK, EventFd};
-    use vm_memory::VolatileSlice;
 
     /// Reads in flight at once. A network disk scales with requests in flight
     /// (256 MB/s with one, about 2 GB/s with 16 on our workers' hyperdisk).
@@ -1597,13 +1696,13 @@ mod read_lanes {
     struct SharedDisk(Arc<DiskBackend>);
 
     impl FileReadWriteAtVolatile for SharedDisk {
-        fn read_at_volatile(&self, slice: VolatileSlice, offset: u64) -> io::Result<usize> {
+        fn read_at_volatile(&self, slice: GuestVolatileSlice, offset: u64) -> io::Result<usize> {
             self.read_vectored_at_volatile(&[slice], offset)
         }
 
         fn read_vectored_at_volatile(
             &self,
-            bufs: &[VolatileSlice],
+            bufs: &[GuestVolatileSlice],
             offset: u64,
         ) -> io::Result<usize> {
             if bufs.is_empty() {
@@ -1618,7 +1717,7 @@ mod read_lanes {
             Ok(len)
         }
 
-        fn write_at_volatile(&self, _slice: VolatileSlice, _offset: u64) -> io::Result<usize> {
+        fn write_at_volatile(&self, _slice: GuestVolatileSlice, _offset: u64) -> io::Result<usize> {
             Err(Error::new(ErrorKind::Unsupported, "read lanes never write"))
         }
     }

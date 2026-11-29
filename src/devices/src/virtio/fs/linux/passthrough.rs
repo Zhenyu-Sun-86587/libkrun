@@ -1221,6 +1221,10 @@ impl PassthroughFs {
     /// (the mappings resolve nodeids through the rebuilt inode map) and before
     /// the guest resumes. A mapping whose file has vanished is skipped with a
     /// warning — that chunk reads as zeros, as it would without replay.
+    pub fn has_active_dax_mappings(&self) -> bool {
+        !self.dax.maps.read().unwrap().is_empty()
+    }
+
     pub fn replay_dax_maps(&self, host_shm_base: u64, shm_size: u64) {
         let maps: Vec<FuseDaxMapSnap> = self.dax.maps.read().unwrap().values().copied().collect();
         for m in maps {
@@ -3060,6 +3064,7 @@ impl FileSystem for PassthroughFs {
         if std::ptr::eq(ret, libc::MAP_FAILED) {
             return Err(io::Error::last_os_error());
         }
+        crate::virtio::record_untracked_memory_mutation();
 
         window.mapped(
             &self.dax,
@@ -3109,6 +3114,7 @@ impl FileSystem for PassthroughFs {
             if std::ptr::eq(ret, libc::MAP_FAILED) {
                 return Err(io::Error::last_os_error());
             }
+            crate::virtio::record_untracked_memory_mutation();
             window.unmapped(req.moffset, end);
         }
 

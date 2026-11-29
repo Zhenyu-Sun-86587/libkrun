@@ -238,6 +238,7 @@ impl Vmm {
         if self.supports_credential_relay_fork()? {
             reply["credential_relay_fork"] = true.into();
         }
+        reply["ram_precopy_dirty_epoch_v1"] = serde_json::json!(self.dirty_epoch_coverage());
         Ok(format!("OK {reply}\n"))
     }
 
@@ -323,6 +324,9 @@ impl Vmm {
                 if preserve_credential_relay && !self.supports_credential_relay_fork()? {
                     return Err("ENOTSUP source has no managed credential relay".into());
                 }
+                // Preserve any active live-migration dirty-epoch session across
+                // STANDBY_ENTER so the immediately following parked CAPTURE_PREPARE
+                // can harvest the final frozen dirty delta before adopt_layered_ram.
                 self.capture_control.standby = Some(StandbyReceipt {
                     managed,
                     preserve_credential_relay,
@@ -331,6 +335,7 @@ impl Vmm {
                     disposition: Disposition::Unknown,
                 });
                 if let Err(e) = self.pause() {
+                    self.abort_dirty_epoch();
                     if self.run_state == VmmRunState::Running {
                         self.capture_control.standby.as_mut().unwrap().disposition =
                             Disposition::Running;
@@ -341,15 +346,17 @@ impl Vmm {
                     Disposition::FailedHeld;
                 self.mmio_device_manager.quiesce_devices();
                 self.devices_quiesced = true;
-                self.mmio_device_manager
-                    .validate_standby_boundary()
-                    .map_err(|e| format!("EIO {e}"))?;
+                if let Err(e) = self.mmio_device_manager.validate_standby_boundary() {
+                    self.abort_dirty_epoch();
+                    return Err(format!("EIO {e}"));
+                }
                 self.capture_control.standby.as_mut().unwrap().disposition = Disposition::Standby;
             }
             "STANDBY_ENTER" | "STANDBY_FORK_ENTER" | "STANDBY_QUERY" if matching => (),
             "STANDBY_WAKE" if matching => {
                 match self.capture_control.standby.as_ref().unwrap().disposition {
                     Disposition::Standby => {
+                        self.abort_dirty_epoch();
                         self.capture_control.standby.as_mut().unwrap().disposition =
                             Disposition::Unknown;
                         let managed = self.capture_control.standby.as_ref().unwrap().managed;

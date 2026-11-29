@@ -3,6 +3,8 @@
 
 mod atomic_bitmap;
 mod slice;
+mod tracked_bitmap;
 
 pub use atomic_bitmap::AtomicBitmap;
 pub use slice::{ArcSlice, RefSlice};
+pub use tracked_bitmap::TrackedBitmap;

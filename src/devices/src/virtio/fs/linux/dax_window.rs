@@ -417,6 +417,7 @@ fn map_fixed(addr: u64, len: u64, prot: i32, file: Option<(RawFd, u64)>) -> io::
     if std::ptr::eq(ret, libc::MAP_FAILED) {
         return Err(io::Error::last_os_error());
     }
+    crate::virtio::record_untracked_memory_mutation();
     Ok(())
 }
 

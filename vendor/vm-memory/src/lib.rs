@@ -50,6 +50,9 @@ mod atomic_integer;
 pub use atomic_integer::AtomicInteger;
 
 pub mod bitmap;
+pub use bitmap::{DefaultBitmap, DefaultBitmapSlice};
+#[cfg(feature = "backend-bitmap")]
+pub use bitmap::TrackedBitmap;
 
 pub mod bytes;
 pub use bytes::{AtomicAccess, ByteValued, Bytes};

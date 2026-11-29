@@ -1692,6 +1692,8 @@ fn build_microvm_with_memory(
     }
 
     let mut vmm = Vmm {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+        dirty_epoch: None,
         #[cfg(target_os = "linux")]
         demand_pager: restore_demand_pager,
         #[cfg(target_os = "linux")]

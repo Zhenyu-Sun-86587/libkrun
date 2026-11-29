@@ -73,6 +73,7 @@ impl Vmm {
                 self.vm
                     .append_guest_memory(&self.guest_memory, region, context.max_memslots())
                     .map_err(|e| format!("register added RAM: {e}"))?;
+                devices::virtio::record_untracked_memory_mutation();
                 if let Some(generation) = next_generation {
                     self.layered_ram = Some(generation);
                 }

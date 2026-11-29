@@ -43,6 +43,7 @@ pub const HOST_NETWORK_ABI_VERSION: u32 = 8;
 pub use self::defs::TsiFlags;
 pub use self::defs::uapi::VIRTIO_ID_VSOCK as TYPE_VSOCK;
 pub use self::device::{Vsock, VsockState};
+pub use self::packet::VsockPacket;
 pub use self::proxy::StreamIntercept;
 
 use bitflags::bitflags;

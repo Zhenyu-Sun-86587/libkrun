@@ -64,12 +64,14 @@ pub(super) struct WorkerQueue {
 }
 
 impl FsServer {
-    #[cfg(target_os = "windows")]
-    fn has_active_dax_mappings(&self) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(super) fn has_active_dax_mappings(&self) -> bool {
         match self {
             FsServer::ReadWrite(server) => server.fs().inner().has_active_dax_mappings(),
             FsServer::ReadOnly(server) => server.fs().inner().inner().has_active_dax_mappings(),
             FsServer::Null(_) => false,
+            #[cfg(target_os = "linux")]
+            FsServer::Live(_) | FsServer::LiveRo(_) => false,
         }
     }
 
@@ -170,7 +172,7 @@ pub(super) struct FsWorker {
 }
 
 impl FsWorker {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(super) fn has_active_dax_mappings(&self) -> bool {
         self.server.has_active_dax_mappings()
     }

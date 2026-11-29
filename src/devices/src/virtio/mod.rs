@@ -9,6 +9,70 @@
 use std;
 use std::any::Any;
 use std::io::Error as IOError;
+use std::sync::atomic::{AtomicU64, Ordering};
+use vm_memory::bitmap::Bitmap;
+use vm_memory::{Address, DefaultBitmapSlice, GuestAddress, GuestMemory, GuestMemoryMmap, VolatileSlice};
+
+/// Volatile slice backed by the workspace's default guest-memory bitmap slice.
+pub type GuestVolatileSlice<'a> = VolatileSlice<'a, DefaultBitmapSlice<'a>>;
+
+static UNTRACKED_MEMORY_MUTATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Mark a guest-physical byte range dirty in the software bitmap after a host
+/// DMA/device write completes.
+#[inline]
+pub fn mark_guest_range_dirty(mem: &GuestMemoryMmap, addr: GuestAddress, len: usize) {
+    if len == 0 {
+        return;
+    }
+    for slice in mem.get_slices(addr, len) {
+        if let Ok(slice) = slice {
+            slice.bitmap().mark_dirty(0, slice.len());
+        }
+    }
+}
+
+/// Record a process-level untracked host-side memory mutation (such as DAX
+/// `mmap(MAP_FIXED)` or GPU resource mapping) so active dirty epochs fall back
+/// to a full capture.
+#[inline]
+pub fn record_untracked_memory_mutation() {
+    UNTRACKED_MEMORY_MUTATIONS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Monotonic count of process-level untracked host-side memory mutations.
+#[inline]
+pub fn untracked_memory_mutations() -> u64 {
+    UNTRACKED_MEMORY_MUTATIONS.load(Ordering::SeqCst)
+}
+
+/// Record an untracked host-side memory mutation (balloon reclaim/hint, remap)
+/// on every guest memory region intersecting `addr..addr+len`, and also mark
+/// the range dirty in the software bitmap as defense-in-depth.
+#[inline]
+pub fn record_guest_range_untracked_mutation(mem: &GuestMemoryMmap, addr: GuestAddress, len: usize) {
+    if len == 0 {
+        return;
+    }
+    mark_guest_range_dirty(mem, addr, len);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use vm_memory::GuestMemoryRegion;
+        let end = addr.raw_value().saturating_add(len as u64);
+        let mut cur = addr.raw_value();
+        while cur < end {
+            let Some(region) = mem.find_region(GuestAddress(cur)) else {
+                break;
+            };
+            region.region_bitmap().record_untracked_mutation();
+            let next = region.start_addr().raw_value().saturating_add(region.len());
+            if next <= cur {
+                break;
+            }
+            cur = next;
+        }
+    }
+}
 
 #[cfg(not(feature = "tee"))]
 pub mod balloon;

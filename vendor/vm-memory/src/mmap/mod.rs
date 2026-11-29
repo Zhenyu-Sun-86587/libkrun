@@ -17,7 +17,7 @@ use std::ops::Deref;
 use std::result;
 
 use crate::address::Address;
-use crate::bitmap::{Bitmap, BS};
+use crate::bitmap::{Bitmap, DefaultBitmap, BS};
 use crate::guest_memory::{self, FileOffset, GuestAddress, GuestUsize, MemoryRegionAddress};
 use crate::region::{
     GuestMemoryRegion, GuestMemoryRegionBytes, GuestRegionCollection, GuestRegionCollectionError,
@@ -53,7 +53,7 @@ pub use windows::MmapRegion;
 /// Represents a continuous region of the guest's physical memory that is backed by a mapping
 /// in the virtual address space of the calling process.
 #[derive(Debug)]
-pub struct GuestRegionMmap<B = ()> {
+pub struct GuestRegionMmap<B = DefaultBitmap> {
     mapping: MmapRegion<B>,
     guest_base: GuestAddress,
 }
@@ -78,6 +78,10 @@ impl<B: Bitmap> GuestRegionMmap<B> {
                 mapping,
                 guest_base,
             })
+    }
+    /// Returns a reference to the underlying region bitmap.
+    pub fn region_bitmap(&self) -> &B {
+        self.mapping.bitmap()
     }
 }
 
@@ -169,7 +173,7 @@ impl<B: Bitmap> GuestMemoryRegionBytes for GuestRegionMmap<B> {}
 /// Represents the entire physical memory of the guest by tracking all its memory regions.
 /// Each region is an instance of `GuestRegionMmap`, being backed by a mapping in the
 /// virtual address space of the calling process.
-pub type GuestMemoryMmap<B = ()> = GuestRegionCollection<GuestRegionMmap<B>>;
+pub type GuestMemoryMmap<B = DefaultBitmap> = GuestRegionCollection<GuestRegionMmap<B>>;
 
 /// Errors that can happen during [`GuestMemoryMmap::from_ranges`] and related functions.
 #[derive(Debug, thiserror::Error)]

@@ -10,10 +10,12 @@ use std::mem::{MaybeUninit, size_of};
 use std::ptr::copy_nonoverlapping;
 use std::result;
 
+use crate::virtio::GuestVolatileSlice;
 use crate::virtio::queue::DescriptorChain;
+use vm_memory::bitmap::Bitmap;
 use vm_memory::{
     Address, ByteValued, Bytes, GuestAddress, GuestMemory, GuestMemoryError, GuestMemoryMmap, Le16,
-    Le32, Le64, VolatileMemoryError, VolatileSlice,
+    Le32, Le64, VolatileMemoryError,
 };
 
 use super::file_traits::{FileReadWriteAtVolatile, FileReadWriteVolatile};
@@ -54,7 +56,7 @@ impl std::error::Error for Error {}
 
 #[derive(Clone)]
 struct DescriptorChainConsumer<'a> {
-    buffers: VecDeque<VolatileSlice<'a>>,
+    buffers: VecDeque<GuestVolatileSlice<'a>>,
     bytes_consumed: usize,
 }
 
@@ -112,7 +114,7 @@ impl<'a> DescriptorChainConsumer<'a> {
     /// the error is returned to the caller.
     fn consume<F>(&mut self, count: usize, f: F) -> io::Result<usize>
     where
-        F: FnOnce(&[VolatileSlice]) -> io::Result<usize>,
+        F: FnOnce(&[GuestVolatileSlice]) -> io::Result<usize>,
     {
         let mut buflen = 0;
         let mut bufs = Vec::with_capacity(self.buffers.len());
@@ -365,7 +367,7 @@ impl<'a> Writer<'a> {
     /// descriptor contains a status byte that must not be part of the I/O.
     #[cfg(feature = "blk")]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn remaining_volatile_slices(&self) -> Vec<VolatileSlice<'a>> {
+    pub(crate) fn remaining_volatile_slices(&self) -> Vec<GuestVolatileSlice<'a>> {
         self.buffer.buffers.iter().copied().collect()
     }
 
@@ -444,6 +446,7 @@ impl io::Write for Writer<'_> {
                 unsafe {
                     copy_nonoverlapping(rem.as_ptr(), vs.ptr_guard_mut().as_ptr(), copy_len);
                 }
+                vs.bitmap().mark_dirty(0, copy_len);
                 rem = &rem[copy_len..];
                 total += copy_len;
             }

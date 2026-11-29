@@ -4,7 +4,6 @@ use std::mem::MaybeUninit;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, OwnedHandle, RawHandle};
 use utils::eventfd::EventFd;
 use utils::windows::AsRawFd;
-use vm_memory::VolatileSlice;
 use vm_memory::bitmap::Bitmap;
 use windows_sys::Win32::{
     Foundation::FALSE,
@@ -16,6 +15,7 @@ use windows_sys::Win32::{
 };
 
 use super::{PortInput, PortInputEmpty, PortOutput, PortTerminalProperties};
+use crate::virtio::GuestVolatileSlice;
 
 pub fn input_to_handle_dup(
     handle: *mut core::ffi::c_void,
@@ -60,7 +60,7 @@ impl AsRawHandle for PortInputHandle {
 }
 
 impl PortInput for PortInputHandle {
-    fn read_volatile(&mut self, buf: &mut VolatileSlice) -> io::Result<usize> {
+    fn read_volatile(&mut self, buf: &mut GuestVolatileSlice) -> io::Result<usize> {
         let len = u32::try_from(buf.len()).map_err(|_| {
             io::Error::new(ErrorKind::InvalidInput, "buffer length exceeds u32::MAX")
         })?;
@@ -101,7 +101,7 @@ impl PortInput for PortInputHandle {
 }
 
 impl PortInput for PortInputEmpty {
-    fn read_volatile(&mut self, _buf: &mut VolatileSlice) -> Result<usize, io::Error> {
+    fn read_volatile(&mut self, _buf: &mut GuestVolatileSlice) -> Result<usize, io::Error> {
         Ok(0)
     }
 
@@ -120,7 +120,7 @@ impl AsRawHandle for PortOutputHandle {
 }
 
 impl PortOutput for PortOutputHandle {
-    fn write_volatile(&mut self, buf: &VolatileSlice) -> io::Result<usize> {
+    fn write_volatile(&mut self, buf: &GuestVolatileSlice) -> io::Result<usize> {
         let len = u32::try_from(buf.len()).map_err(|_| {
             io::Error::new(ErrorKind::InvalidInput, "buffer length exceeds u32::MAX")
         })?;

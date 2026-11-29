@@ -600,6 +600,62 @@ impl MMIODeviceManager {
         Ok(())
     }
 
+    /// Audit every attached virtio device to prove complete userspace RAM
+    /// writer coverage before enabling KVM bitmap dirty-epoch precopy.
+    ///
+    /// Returns `Ok(())` only when every attached device has both quiesce
+    /// support and proven dirty-bitmap coverage for all guest RAM writes, with
+    /// no active DAX mappings or active balloon reclaim/hinting.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    pub(crate) fn dirty_epoch_device_audit(&self) -> std::result::Result<(), String> {
+        use devices::virtio::{Balloon, Console, Rng, Vsock};
+        for dev in &self.virtio_devices {
+            let guard = dev.lock().expect("poisoned virtio device lock");
+            let concrete = guard.as_any();
+            if concrete.is::<Console>() || concrete.is::<Rng>() || concrete.is::<Vsock>() {
+                continue;
+            }
+            #[cfg(feature = "blk")]
+            if concrete.is::<devices::virtio::Block>()
+                || concrete.is::<devices::virtio::guest_gate::GuestGate>()
+            {
+                continue;
+            }
+            #[cfg(feature = "net")]
+            if concrete.is::<devices::virtio::Net>() {
+                continue;
+            }
+            if let Some(balloon) = concrete.downcast_ref::<Balloon>() {
+                let (target, actual) = balloon.pages();
+                if target != 0 || actual != 0 {
+                    return Err(format!(
+                        "balloon has active target/actual pages ({target}/{actual})"
+                    ));
+                }
+                if balloon.hint_in_progress() {
+                    return Err("balloon free-page hinting is in progress".into());
+                }
+                continue;
+            }
+            #[cfg(not(feature = "aws-nitro"))]
+            if let Some(fs) = concrete.downcast_ref::<devices::virtio::Fs>() {
+                if fs.has_active_dax_mappings() {
+                    return Err("virtio-fs has active DAX mappings".into());
+                }
+                if fs.has_passthrough_dax_window() {
+                    return Err("virtio-fs passthrough DAX window has unproven host-file mutation coverage".into());
+                }
+                continue;
+            }
+            return Err(format!(
+                "device {} ({}) is outside proven dirty-epoch writer coverage",
+                guard.device_name(),
+                guard.device_type()
+            ));
+        }
+        Ok(())
+    }
+
     #[cfg(all(
         target_os = "linux",
         target_arch = "x86_64",

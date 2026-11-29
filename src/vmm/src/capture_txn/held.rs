@@ -405,8 +405,13 @@ impl Vmm {
         let inventory = self.mmio_device_manager.capture_inventory()?;
         let vcpu_states = self.save_vcpu_states().map_err(|e| e.to_string())?;
         if vcpu_states.iter().any(|v| v.runs_nested_guest()) {
+            self.abort_dirty_epoch();
             return Err("nested KVM memory cannot form a held capture".into());
         }
+        // Harvest final frozen dirty-page delta AFTER all vCPUs are paused and
+        // all devices are quiesced, and strictly BEFORE adopt_layered_ram /
+        // capture_layered_ram remaps guest RAM. Always disables dirty logging.
+        let precopy_final = self.finish_frozen_dirty_epoch();
         let mut devices = self.snapshot_devices();
         if managed {
             use devices::virtio::{guest_gate::ParkedState, persist::DeviceSnapshot};
@@ -517,10 +522,14 @@ impl Vmm {
             .map(|f| File::open(format!("/proc/self/fd/{}", f.as_raw_fd())))
             .collect::<io::Result<_>>()
             .map_err(|e| e.to_string())?;
-        let header=format!("OK {}\n",json!({"protocol":"CaptureControl/1", "export": if managed {"parked"} else {"raw"},
+        let mut head_json = json!({"protocol":"CaptureControl/1", "export": if managed {"parked"} else {"raw"},
            "session":token.session,"hold_token":format!("{:032x}",token.nonce),"clone_ready":false,
            "checkpoint_bytes":checkpoint.len(),"descriptor_bytes":descriptor.len(),"fd_count":backings.len(),
-           "devices":inventory})).into_bytes();
+           "devices":inventory});
+        if let Some(final_delta) = precopy_final {
+            head_json["precopy_final"] = json!(final_delta);
+        }
+        let header = format!("OK {head_json}\n").into_bytes();
         Ok(CapturePoint::Native(Arc::new(HeldExport {
             header,
             checkpoint,
@@ -709,6 +718,7 @@ impl Vmm {
                     record.phase = Phase::Held;
                 }
                 Err(e) => {
+                    self.abort_dirty_epoch();
                     self.capture_control.capture.as_mut().unwrap().error = Some(e.clone());
                     return Err(format!("EIO held capture: {e}"));
                 }

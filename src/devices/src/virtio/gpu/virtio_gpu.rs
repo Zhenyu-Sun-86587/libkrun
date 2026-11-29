@@ -41,7 +41,8 @@ use rutabaga_gfx::{
 };
 #[cfg(target_os = "macos")]
 use utils::worker_message::WorkerMessage;
-use vm_memory::{GuestAddress, GuestMemory, GuestMemoryMmap, VolatileSlice};
+use vm_memory::{GuestAddress, GuestMemory, GuestMemoryMmap};
+use crate::virtio::GuestVolatileSlice;
 
 use super::{GpuError, Result};
 use crate::virtio::display::DisplayInfo;
@@ -1333,7 +1334,7 @@ impl VirtioGpu {
         ctx_id: u32,
         resource_id: u32,
         transfer: Transfer3D,
-        buf: Option<VolatileSlice>,
+        buf: Option<GuestVolatileSlice>,
     ) -> VirtioGpuResult {
         // Reads into a caller-provided slice are not wired up; the only
         // caller targets the resource's attached iovecs.

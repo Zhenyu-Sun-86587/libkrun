@@ -9,7 +9,12 @@ use std::os::unix::io::AsRawFd;
 
 #[cfg(feature = "blk")]
 use imago::io_buffers::{IoVector, IoVectorMut};
+#[cfg(not(windows))]
+use vm_memory::bitmap::Bitmap;
+#[cfg(windows)]
 use vm_memory::VolatileSlice;
+
+use crate::virtio::GuestVolatileSlice;
 
 #[cfg(not(windows))]
 use libc::{c_int, c_void, read, readv, size_t, write, writev};
@@ -39,14 +44,14 @@ impl FileSetLen for File {
 pub trait FileReadWriteVolatile {
     /// Read bytes from this file into the given slice, returning the number of bytes read on
     /// success.
-    fn read_volatile(&mut self, slice: VolatileSlice) -> Result<usize>;
+    fn read_volatile(&mut self, slice: GuestVolatileSlice) -> Result<usize>;
 
     /// Like `read_volatile`, except it reads to a slice of buffers. Data is copied to fill each
     /// buffer in order, with the final buffer written to possibly being only partially filled. This
     /// method must behave as a single call to `read_volatile` with the buffers concatenated would.
     /// The default implementation calls `read_volatile` with either the first nonempty buffer
     /// provided, or returns `Ok(0)` if none exists.
-    fn read_vectored_volatile(&mut self, bufs: &[VolatileSlice]) -> Result<usize> {
+    fn read_vectored_volatile(&mut self, bufs: &[GuestVolatileSlice]) -> Result<usize> {
         bufs.iter()
             .find(|b| !b.is_empty())
             .map(|&b| self.read_volatile(b))
@@ -55,7 +60,7 @@ pub trait FileReadWriteVolatile {
 
     /// Reads bytes from this into the given slice until all bytes in the slice are written, or an
     /// error is returned.
-    fn read_exact_volatile(&mut self, mut slice: VolatileSlice) -> Result<()> {
+    fn read_exact_volatile(&mut self, mut slice: GuestVolatileSlice) -> Result<()> {
         while !slice.is_empty() {
             let bytes_read = self.read_volatile(slice)?;
             if bytes_read == 0 {
@@ -70,14 +75,14 @@ pub trait FileReadWriteVolatile {
 
     /// Write bytes from the slice to the given file, returning the number of bytes written on
     /// success.
-    fn write_volatile(&mut self, slice: VolatileSlice) -> Result<usize>;
+    fn write_volatile(&mut self, slice: GuestVolatileSlice) -> Result<usize>;
 
     /// Like `write_volatile`, except that it writes from a slice of buffers. Data is copied from
     /// each buffer in order, with the final buffer read from possibly being only partially
     /// consumed. This method must behave as a call to `write_volatile` with the buffers
     /// concatenated would. The default implementation calls `write_volatile` with either the first
     /// nonempty buffer provided, or returns `Ok(0)` if none exists.
-    fn write_vectored_volatile(&mut self, bufs: &[VolatileSlice]) -> Result<usize> {
+    fn write_vectored_volatile(&mut self, bufs: &[GuestVolatileSlice]) -> Result<usize> {
         bufs.iter()
             .find(|b| !b.is_empty())
             .map(|&b| self.write_volatile(b))
@@ -86,7 +91,7 @@ pub trait FileReadWriteVolatile {
 
     /// Write bytes from the slice to the given file until all the bytes from the slice have been
     /// written, or an error is returned.
-    fn write_all_volatile(&mut self, mut slice: VolatileSlice) -> Result<()> {
+    fn write_all_volatile(&mut self, mut slice: GuestVolatileSlice) -> Result<()> {
         while !slice.is_empty() {
             let bytes_written = self.write_volatile(slice)?;
             if bytes_written == 0 {
@@ -101,27 +106,27 @@ pub trait FileReadWriteVolatile {
 }
 
 impl<T: FileReadWriteVolatile + ?Sized> FileReadWriteVolatile for &mut T {
-    fn read_volatile(&mut self, slice: VolatileSlice) -> Result<usize> {
+    fn read_volatile(&mut self, slice: GuestVolatileSlice) -> Result<usize> {
         (**self).read_volatile(slice)
     }
 
-    fn read_vectored_volatile(&mut self, bufs: &[VolatileSlice]) -> Result<usize> {
+    fn read_vectored_volatile(&mut self, bufs: &[GuestVolatileSlice]) -> Result<usize> {
         (**self).read_vectored_volatile(bufs)
     }
 
-    fn read_exact_volatile(&mut self, slice: VolatileSlice) -> Result<()> {
+    fn read_exact_volatile(&mut self, slice: GuestVolatileSlice) -> Result<()> {
         (**self).read_exact_volatile(slice)
     }
 
-    fn write_volatile(&mut self, slice: VolatileSlice) -> Result<usize> {
+    fn write_volatile(&mut self, slice: GuestVolatileSlice) -> Result<usize> {
         (**self).write_volatile(slice)
     }
 
-    fn write_vectored_volatile(&mut self, bufs: &[VolatileSlice]) -> Result<usize> {
+    fn write_vectored_volatile(&mut self, bufs: &[GuestVolatileSlice]) -> Result<usize> {
         (**self).write_vectored_volatile(bufs)
     }
 
-    fn write_all_volatile(&mut self, slice: VolatileSlice) -> Result<()> {
+    fn write_all_volatile(&mut self, slice: GuestVolatileSlice) -> Result<()> {
         (**self).write_all_volatile(slice)
     }
 }
@@ -130,14 +135,14 @@ impl<T: FileReadWriteVolatile + ?Sized> FileReadWriteVolatile for &mut T {
 pub trait FileReadWriteAtVolatile {
     /// Reads bytes from this file at `offset` into the given slice, returning the number of bytes
     /// read on success.
-    fn read_at_volatile(&self, slice: VolatileSlice, offset: u64) -> Result<usize>;
+    fn read_at_volatile(&self, slice: GuestVolatileSlice, offset: u64) -> Result<usize>;
 
     /// Like `read_at_volatile`, except it reads to a slice of buffers. Data is copied to fill each
     /// buffer in order, with the final buffer written to possibly being only partially filled. This
     /// method must behave as a single call to `read_at_volatile` with the buffers concatenated
     /// would. The default implementation calls `read_at_volatile` with either the first nonempty
     /// buffer provided, or returns `Ok(0)` if none exists.
-    fn read_vectored_at_volatile(&self, bufs: &[VolatileSlice], offset: u64) -> Result<usize> {
+    fn read_vectored_at_volatile(&self, bufs: &[GuestVolatileSlice], offset: u64) -> Result<usize> {
         if let Some(&slice) = bufs.first() {
             self.read_at_volatile(slice, offset)
         } else {
@@ -147,7 +152,7 @@ pub trait FileReadWriteAtVolatile {
 
     /// Reads bytes from this file at `offset` into the given slice until all bytes in the slice are
     /// read, or an error is returned.
-    fn read_exact_at_volatile(&self, mut slice: VolatileSlice, mut offset: u64) -> Result<()> {
+    fn read_exact_at_volatile(&self, mut slice: GuestVolatileSlice, mut offset: u64) -> Result<()> {
         while !slice.is_empty() {
             match self.read_at_volatile(slice, offset) {
                 Ok(0) => return Err(Error::from(ErrorKind::UnexpectedEof)),
@@ -164,14 +169,18 @@ pub trait FileReadWriteAtVolatile {
 
     /// Writes bytes from this file at `offset` into the given slice, returning the number of bytes
     /// written on success.
-    fn write_at_volatile(&self, slice: VolatileSlice, offset: u64) -> Result<usize>;
+    fn write_at_volatile(&self, slice: GuestVolatileSlice, offset: u64) -> Result<usize>;
 
     /// Like `write_at_at_volatile`, except that it writes from a slice of buffers. Data is copied
     /// from each buffer in order, with the final buffer read from possibly being only partially
     /// consumed. This method must behave as a call to `write_at_volatile` with the buffers
     /// concatenated would. The default implementation calls `write_at_volatile` with either the
     /// first nonempty buffer provided, or returns `Ok(0)` if none exists.
-    fn write_vectored_at_volatile(&self, bufs: &[VolatileSlice], offset: u64) -> Result<usize> {
+    fn write_vectored_at_volatile(
+        &self,
+        bufs: &[GuestVolatileSlice],
+        offset: u64,
+    ) -> Result<usize> {
         if let Some(&slice) = bufs.first() {
             self.write_at_volatile(slice, offset)
         } else {
@@ -181,7 +190,7 @@ pub trait FileReadWriteAtVolatile {
 
     /// Writes bytes from this file at `offset` into the given slice until all bytes in the slice
     /// are written, or an error is returned.
-    fn write_all_at_volatile(&self, mut slice: VolatileSlice, mut offset: u64) -> Result<()> {
+    fn write_all_at_volatile(&self, mut slice: GuestVolatileSlice, mut offset: u64) -> Result<()> {
         while !slice.is_empty() {
             match self.write_at_volatile(slice, offset) {
                 Ok(0) => return Err(Error::from(ErrorKind::WriteZero)),
@@ -198,28 +207,51 @@ pub trait FileReadWriteAtVolatile {
 }
 
 impl<T: FileReadWriteAtVolatile + ?Sized> FileReadWriteAtVolatile for &T {
-    fn read_at_volatile(&self, slice: VolatileSlice, offset: u64) -> Result<usize> {
+    fn read_at_volatile(&self, slice: GuestVolatileSlice, offset: u64) -> Result<usize> {
         (**self).read_at_volatile(slice, offset)
     }
 
-    fn read_vectored_at_volatile(&self, bufs: &[VolatileSlice], offset: u64) -> Result<usize> {
+    fn read_vectored_at_volatile(&self, bufs: &[GuestVolatileSlice], offset: u64) -> Result<usize> {
         (**self).read_vectored_at_volatile(bufs, offset)
     }
 
-    fn read_exact_at_volatile(&self, slice: VolatileSlice, offset: u64) -> Result<()> {
+    fn read_exact_at_volatile(&self, slice: GuestVolatileSlice, offset: u64) -> Result<()> {
         (**self).read_exact_at_volatile(slice, offset)
     }
 
-    fn write_at_volatile(&self, slice: VolatileSlice, offset: u64) -> Result<usize> {
+    fn write_at_volatile(&self, slice: GuestVolatileSlice, offset: u64) -> Result<usize> {
         (**self).write_at_volatile(slice, offset)
     }
 
-    fn write_vectored_at_volatile(&self, bufs: &[VolatileSlice], offset: u64) -> Result<usize> {
+    fn write_vectored_at_volatile(
+        &self,
+        bufs: &[GuestVolatileSlice],
+        offset: u64,
+    ) -> Result<usize> {
         (**self).write_vectored_at_volatile(bufs, offset)
     }
 
-    fn write_all_at_volatile(&self, slice: VolatileSlice, offset: u64) -> Result<()> {
+    fn write_all_at_volatile(&self, slice: GuestVolatileSlice, offset: u64) -> Result<()> {
         (**self).write_all_at_volatile(slice, offset)
+    }
+}
+
+#[cfg(not(windows))]
+fn mark_slices_dirty(bufs: &[GuestVolatileSlice], mut bytes: usize) {
+    for slice in bufs {
+        if bytes == 0 {
+            break;
+        }
+        let n = bytes.min(slice.len());
+        slice.bitmap().mark_dirty(0, n);
+        bytes -= n;
+    }
+}
+
+#[cfg(not(windows))]
+fn mark_all_slices_dirty(bufs: &[GuestVolatileSlice]) {
+    for slice in bufs {
+        slice.bitmap().mark_dirty(0, slice.len());
     }
 }
 
@@ -227,7 +259,7 @@ impl<T: FileReadWriteAtVolatile + ?Sized> FileReadWriteAtVolatile for &T {
 macro_rules! volatile_impl {
     ($ty:ty) => {
         impl FileReadWriteVolatile for $ty {
-            fn read_volatile(&mut self, slice: VolatileSlice) -> Result<usize> {
+            fn read_volatile(&mut self, slice: GuestVolatileSlice) -> Result<usize> {
                 // Safe because only bytes inside the slice are accessed and the kernel is expected
                 // to handle arbitrary memory for I/O.
                 let ret = unsafe {
@@ -238,13 +270,19 @@ macro_rules! volatile_impl {
                     )
                 };
                 if ret >= 0 {
-                    Ok(ret as usize)
+                    let n = ret as usize;
+                    slice.bitmap().mark_dirty(0, n);
+                    Ok(n)
                 } else {
-                    Err(Error::last_os_error())
+                    let err = Error::last_os_error();
+                    if err.kind() != ErrorKind::WouldBlock && err.kind() != ErrorKind::Interrupted {
+                        slice.bitmap().mark_dirty(0, slice.len());
+                    }
+                    Err(err)
                 }
             }
 
-            fn read_vectored_volatile(&mut self, bufs: &[VolatileSlice]) -> Result<usize> {
+            fn read_vectored_volatile(&mut self, bufs: &[GuestVolatileSlice]) -> Result<usize> {
                 let iovecs: Vec<libc::iovec> = bufs
                     .iter()
                     .map(|s| libc::iovec {
@@ -261,13 +299,19 @@ macro_rules! volatile_impl {
                 // expected to handle arbitrary memory for I/O.
                 let ret = unsafe { readv(self.as_raw_fd(), &iovecs[0], iovecs.len() as c_int) };
                 if ret >= 0 {
-                    Ok(ret as usize)
+                    let n = ret as usize;
+                    mark_slices_dirty(bufs, n);
+                    Ok(n)
                 } else {
-                    Err(Error::last_os_error())
+                    let err = Error::last_os_error();
+                    if err.kind() != ErrorKind::WouldBlock && err.kind() != ErrorKind::Interrupted {
+                        mark_all_slices_dirty(bufs);
+                    }
+                    Err(err)
                 }
             }
 
-            fn write_volatile(&mut self, slice: VolatileSlice) -> Result<usize> {
+            fn write_volatile(&mut self, slice: GuestVolatileSlice) -> Result<usize> {
                 // Safe because only bytes inside the slice are accessed and the kernel is expected
                 // to handle arbitrary memory for I/O.
                 let ret = unsafe {
@@ -284,7 +328,7 @@ macro_rules! volatile_impl {
                 }
             }
 
-            fn write_vectored_volatile(&mut self, bufs: &[VolatileSlice]) -> Result<usize> {
+            fn write_vectored_volatile(&mut self, bufs: &[GuestVolatileSlice]) -> Result<usize> {
                 let iovecs: Vec<libc::iovec> = bufs
                     .iter()
                     .map(|s| libc::iovec {
@@ -309,7 +353,7 @@ macro_rules! volatile_impl {
         }
 
         impl FileReadWriteAtVolatile for $ty {
-            fn read_at_volatile(&self, slice: VolatileSlice, offset: u64) -> Result<usize> {
+            fn read_at_volatile(&self, slice: GuestVolatileSlice, offset: u64) -> Result<usize> {
                 // Safe because only bytes inside the slice are accessed and the kernel is expected
                 // to handle arbitrary memory for I/O.
                 let ret = unsafe {
@@ -322,15 +366,21 @@ macro_rules! volatile_impl {
                 };
 
                 if ret >= 0 {
-                    Ok(ret as usize)
+                    let n = ret as usize;
+                    slice.bitmap().mark_dirty(0, n);
+                    Ok(n)
                 } else {
-                    Err(Error::last_os_error())
+                    let err = Error::last_os_error();
+                    if err.kind() != ErrorKind::WouldBlock && err.kind() != ErrorKind::Interrupted {
+                        slice.bitmap().mark_dirty(0, slice.len());
+                    }
+                    Err(err)
                 }
             }
 
             fn read_vectored_at_volatile(
                 &self,
-                bufs: &[VolatileSlice],
+                bufs: &[GuestVolatileSlice],
                 offset: u64,
             ) -> Result<usize> {
                 let iovecs: Vec<libc::iovec> = bufs
@@ -356,13 +406,19 @@ macro_rules! volatile_impl {
                     )
                 };
                 if ret >= 0 {
-                    Ok(ret as usize)
+                    let n = ret as usize;
+                    mark_slices_dirty(bufs, n);
+                    Ok(n)
                 } else {
-                    Err(Error::last_os_error())
+                    let err = Error::last_os_error();
+                    if err.kind() != ErrorKind::WouldBlock && err.kind() != ErrorKind::Interrupted {
+                        mark_all_slices_dirty(bufs);
+                    }
+                    Err(err)
                 }
             }
 
-            fn write_at_volatile(&self, slice: VolatileSlice, offset: u64) -> Result<usize> {
+            fn write_at_volatile(&self, slice: GuestVolatileSlice, offset: u64) -> Result<usize> {
                 // Safe because only bytes inside the slice are accessed and the kernel is expected
                 // to handle arbitrary memory for I/O.
                 let ret = unsafe {
@@ -383,7 +439,7 @@ macro_rules! volatile_impl {
 
             fn write_vectored_at_volatile(
                 &self,
-                bufs: &[VolatileSlice],
+                bufs: &[GuestVolatileSlice],
                 offset: u64,
             ) -> Result<usize> {
                 let iovecs: Vec<libc::iovec> = bufs
@@ -655,11 +711,11 @@ impl FileReadWriteAtVolatile for File {
 
 #[cfg(feature = "blk")]
 impl FileReadWriteAtVolatile for DiskProperties {
-    fn read_at_volatile(&self, slice: VolatileSlice, offset: u64) -> Result<usize> {
+    fn read_at_volatile(&self, slice: GuestVolatileSlice, offset: u64) -> Result<usize> {
         self.read_vectored_at_volatile(&[slice], offset)
     }
 
-    fn read_vectored_at_volatile(&self, bufs: &[VolatileSlice], offset: u64) -> Result<usize> {
+    fn read_vectored_at_volatile(&self, bufs: &[GuestVolatileSlice], offset: u64) -> Result<usize> {
         if bufs.is_empty() {
             return Ok(0);
         }
@@ -689,11 +745,15 @@ impl FileReadWriteAtVolatile for DiskProperties {
         Ok(full_length)
     }
 
-    fn write_at_volatile(&self, slice: VolatileSlice, offset: u64) -> Result<usize> {
+    fn write_at_volatile(&self, slice: GuestVolatileSlice, offset: u64) -> Result<usize> {
         self.write_vectored_at_volatile(&[slice], offset)
     }
 
-    fn write_vectored_at_volatile(&self, bufs: &[VolatileSlice], offset: u64) -> Result<usize> {
+    fn write_vectored_at_volatile(
+        &self,
+        bufs: &[GuestVolatileSlice],
+        offset: u64,
+    ) -> Result<usize> {
         if bufs.is_empty() {
             return Ok(0);
         }

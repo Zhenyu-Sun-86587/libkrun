@@ -42,6 +42,7 @@ backend-bitmap = [
     "dep:libc",
     "dep:winapi",
 ]
+dirty-tracking = ["backend-bitmap"]
 backend-mmap = [
     "dep:libc",
     "dep:winapi",

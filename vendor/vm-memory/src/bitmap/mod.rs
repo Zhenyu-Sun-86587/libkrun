@@ -14,7 +14,23 @@ use std::fmt::Debug;
 use crate::{GuestMemory, GuestMemoryRegion};
 
 #[cfg(feature = "backend-bitmap")]
-pub use backend::{ArcSlice, AtomicBitmap, RefSlice};
+pub use backend::{ArcSlice, AtomicBitmap, RefSlice, TrackedBitmap};
+
+/// Default region bitmap type for `GuestMemoryMmap` / `MmapRegion`.
+#[cfg(feature = "dirty-tracking")]
+pub type DefaultBitmap = TrackedBitmap;
+
+/// Default region bitmap type for `GuestMemoryMmap` / `MmapRegion`.
+#[cfg(not(feature = "dirty-tracking"))]
+pub type DefaultBitmap = ();
+
+/// Default `BitmapSlice` type associated with [`DefaultBitmap`].
+#[cfg(feature = "dirty-tracking")]
+pub type DefaultBitmapSlice<'a> = RefSlice<'a, TrackedBitmap>;
+
+/// Default `BitmapSlice` type associated with [`DefaultBitmap`].
+#[cfg(not(feature = "dirty-tracking"))]
+pub type DefaultBitmapSlice<'a> = ();
 
 /// Trait implemented by types that support creating `BitmapSlice` objects.
 pub trait WithBitmapSlice<'a> {

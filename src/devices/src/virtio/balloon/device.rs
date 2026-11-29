@@ -282,6 +282,7 @@ impl Balloon {
         }
         if pages > 0 || self.config.num_pages > 0 {
             self.last_reclaim = Some(std::time::Instant::now());
+            crate::virtio::record_untracked_memory_mutation();
         }
         self.config.num_pages = pages;
         if let DeviceState::Activated(_, ref interrupt) = self.device_state {
@@ -313,6 +314,7 @@ impl Balloon {
             return Err("the device is not active");
         };
         let cmd_id = next_hint_cmd_id(self.hint.cmd_id);
+        crate::virtio::record_untracked_memory_mutation();
         self.hint = FreePageHint {
             cmd_id,
             ..FreePageHint::default()
@@ -327,6 +329,12 @@ impl Balloon {
             finished: self.hint.finished,
             bytes: self.hint.bytes,
         }
+    }
+
+    /// True while a free-page hinting round is active (the guest may still be
+    /// submitting blocks for host discard/remap).
+    pub fn hint_in_progress(&self) -> bool {
+        self.config.free_page_report_cmd_id > uapi::VIRTIO_BALLOON_CMD_ID_DONE
     }
 
     /// Let the guest free the blocks it is holding for the current round.
@@ -731,6 +739,11 @@ fn release_guest_range(mem: &GuestMemoryMmap, gpa: u64, len: u64) -> bool {
         match whole_host_pages(gpa, host_addr, len) {
             Some((gpa, host_addr, whole)) => {
                 zeroed &= whole == len && release_region_part(mem, gpa, host_addr, whole);
+                crate::virtio::record_guest_range_untracked_mutation(
+                    mem,
+                    vm_memory::GuestAddress(gpa),
+                    whole as usize,
+                );
             }
             None => zeroed = false,
         }
@@ -844,7 +857,12 @@ fn zero_hinted_private_part(gpa: u64, host_addr: *mut u8, len: u64) {
 fn clear_hinted_range(mem: &GuestMemoryMmap, gpa: u64, len: u64) {
     for_each_region_part(mem, gpa, len, |gpa, host_addr, len| {
         if let Some((gpa, host_addr, len)) = whole_host_pages(gpa, host_addr, len) {
-            clear_hinted_part(mem, gpa, host_addr, len)
+            clear_hinted_part(mem, gpa, host_addr, len);
+            crate::virtio::record_guest_range_untracked_mutation(
+                mem,
+                vm_memory::GuestAddress(gpa),
+                len as usize,
+            );
         }
     });
 }

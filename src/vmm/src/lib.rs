@@ -21,6 +21,8 @@ pub mod builder;
 pub mod cpu_growth;
 mod host_network;
 #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+pub mod dirty_epoch;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
 pub mod kernel_cow;
 pub use host_network::ABI_VERSION as HOST_NETWORK_ABI_VERSION;
 #[cfg(all(
@@ -525,6 +527,8 @@ pub struct Vmm {
     kernel_cow_ram: bool,
     #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
     guest_gate: Option<Arc<Mutex<devices::virtio::guest_gate::GuestGate>>>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    dirty_epoch: Option<dirty_epoch::DirtyEpochSession>,
     // Guest VM core resources.
     // Must drop before `guest_memory`: the handler can reference its mappings.
     #[cfg(target_os = "linux")]
@@ -725,6 +729,7 @@ fn paused_vm_with_failed_ram_mapping_cannot_capture_or_rearm() {
         #[cfg(feature = "blk")]
         kernel_cow_ram: false,
         guest_gate: None,
+        dirty_epoch: None,
         prototype_memory: None,
         memory_growth_topology: None,
         prototype_cpu_topology: None,

@@ -10,9 +10,10 @@ use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use vm_memory::bitmap::Bitmap;
-use vm_memory::{VolatileMemoryError, VolatileSlice, WriteVolatile};
+use vm_memory::{VolatileMemoryError, WriteVolatile};
 
 use super::{PortInput, PortInputEmpty, PortOutput, PortTerminalProperties};
+use crate::virtio::GuestVolatileSlice;
 
 pub fn stdin() -> Result<Box<dyn PortInput + Send>, nix::Error> {
     let fd = dup_raw_fd_into_owned(STDIN_FILENO)?;
@@ -68,7 +69,7 @@ impl AsRawFd for PortInputFd {
 }
 
 impl PortInput for PortInputFd {
-    fn read_volatile(&mut self, buf: &mut VolatileSlice) -> io::Result<usize> {
+    fn read_volatile(&mut self, buf: &mut GuestVolatileSlice) -> io::Result<usize> {
         // This source code is copied from vm-memory, except it fixes an issue, where
         // the original code would does not handle handle EWOULDBLOCK
 
@@ -110,7 +111,7 @@ impl PortInput for PortInputFd {
 }
 
 impl PortInput for PortInputEmpty {
-    fn read_volatile(&mut self, _buf: &mut VolatileSlice) -> Result<usize, io::Error> {
+    fn read_volatile(&mut self, _buf: &mut GuestVolatileSlice) -> Result<usize, io::Error> {
         Ok(0)
     }
 
@@ -135,7 +136,7 @@ impl AsRawFd for PortOutputFd {
 }
 
 impl PortOutput for PortOutputFd {
-    fn write_volatile(&mut self, buf: &VolatileSlice) -> Result<usize, io::Error> {
+    fn write_volatile(&mut self, buf: &GuestVolatileSlice) -> Result<usize, io::Error> {
         self.0.write_volatile(buf).map_err(|e| match e {
             VolatileMemoryError::IOError(e) => e,
             e => {
@@ -211,7 +212,7 @@ impl Default for PortInputSigInt {
 }
 
 impl PortInput for PortInputSigInt {
-    fn read_volatile(&mut self, buf: &mut VolatileSlice) -> Result<usize, io::Error> {
+    fn read_volatile(&mut self, buf: &mut GuestVolatileSlice) -> Result<usize, io::Error> {
         self.sigint_evt.read()?;
         log::trace!("SIGINT received");
         buf.copy_from(&[3u8]); //ASCII 'ETX' -> generates SIGINIT in a terminal

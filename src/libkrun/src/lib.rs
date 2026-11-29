@@ -2086,6 +2086,8 @@ fn lazy_ram_unready(verb: &str) -> Option<String> {
             | "FINISH_SAVE_SPARSE"
             | "FORK"
             | "CAPTURE_PREPARE"
+            | "PRECOPY_START"
+            | "PRECOPY_READ_ROUND"
             | "FORK_CONTINUE"
             | "FORK_CONTINUE_PAGED"
     );
@@ -2126,7 +2128,8 @@ fn handle_control_stream(
             #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
             if (verb.starts_with("CAPTURE_")
                 || verb.starts_with("STANDBY_")
-                || verb.starts_with("GUEST_GATE_"))
+                || verb.starts_with("GUEST_GATE_")
+                || verb.starts_with("PRECOPY_"))
                 && !vmm::retained_fds::local_control_peer(&stream)
             {
                 let _ = stream.write_all(b"ERR EPERM untrusted native control peer\n");
@@ -2175,6 +2178,7 @@ fn handle_control_stream(
                         | "STANDBY_QUERY"
                         | "STANDBY_WAKE"
                         | "GUEST_GATE_QUERY"
+                        | "PRECOPY_ABORT"
                 )
             {
                 let _ = stream.write_all(b"ERR EBUSY native standby owns the VMM\n");
@@ -2205,6 +2209,37 @@ fn handle_control_stream(
                         .is_some_and(|controller| controller.blocks_release(&verb, _arg)) =>
                 {
                     "ERR EBUSY writer pivot still owns the held capture\n".into()
+                }
+                #[cfg(all(
+                    target_os = "linux",
+                    target_arch = "x86_64",
+                    feature = "blk",
+                    not(feature = "tee")
+                ))]
+                "PRECOPY_START" | "PRECOPY_ABORT" => vmm
+                    .lock()
+                    .unwrap()
+                    .precopy_control(&verb, _arg)
+                    .unwrap_or_else(|e| format!("ERR {e}\n")),
+                #[cfg(all(
+                    target_os = "linux",
+                    target_arch = "x86_64",
+                    feature = "blk",
+                    not(feature = "tee")
+                ))]
+                "PRECOPY_READ_ROUND" => {
+                    let round = vmm.lock().unwrap().precopy_read_round_export(_arg);
+                    match round {
+                        Ok(round) => {
+                            let _ = std::thread::Builder::new()
+                                .name("krun precopy-tx".into())
+                                .spawn(move || {
+                                    let _ = round.send_to(&stream);
+                                });
+                            return;
+                        }
+                        Err(e) => format!("ERR {e}\n"),
+                    }
                 }
                 #[cfg(all(
                     target_os = "linux",

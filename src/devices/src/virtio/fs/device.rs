@@ -258,6 +258,25 @@ impl Fs {
         defs::FS_DEV_ID
     }
 
+    /// True when this virtio-fs device currently holds active DAX window
+    /// mappings (host-file `MAP_SHARED | MAP_FIXED` views inside guest RAM).
+    #[cfg(target_os = "linux")]
+    pub fn has_active_dax_mappings(&self) -> bool {
+        self.server
+            .as_ref()
+            .is_some_and(|s| s.has_active_dax_mappings())
+            || self
+                .quiesced_workers
+                .iter()
+                .any(|w| w.has_active_dax_mappings())
+    }
+
+    /// True when this virtio-fs device can serve host-file DAX mappings
+    /// (i.e. has a passthrough backend and a DAX shared memory window).
+    pub fn has_passthrough_dax_window(&self) -> bool {
+        self.passthrough_cfg.is_some() && self.shm_region.is_some()
+    }
+
     /// Repair this device's DAX window after the host mappings inside it were
     /// replaced. Safe to call at any time: it re-applies exactly the mappings
     /// the guest still has, and is a no-op without a window or an active server.

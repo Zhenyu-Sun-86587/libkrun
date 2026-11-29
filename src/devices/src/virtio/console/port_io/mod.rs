@@ -1,7 +1,9 @@
 use log::Level;
 use std::io;
 use utils::eventfd::EventFd;
-use vm_memory::{VolatileSlice, WriteVolatile};
+use vm_memory::WriteVolatile;
+
+use crate::virtio::GuestVolatileSlice;
 
 #[cfg(unix)]
 mod unix;
@@ -14,13 +16,13 @@ mod windows;
 pub use windows::*;
 
 pub trait PortInput {
-    fn read_volatile(&mut self, buf: &mut VolatileSlice) -> Result<usize, io::Error>;
+    fn read_volatile(&mut self, buf: &mut GuestVolatileSlice) -> Result<usize, io::Error>;
 
     fn wait_until_readable(&self, stopfd: Option<&EventFd>);
 }
 
 pub trait PortOutput {
-    fn write_volatile(&mut self, buf: &VolatileSlice) -> Result<usize, io::Error>;
+    fn write_volatile(&mut self, buf: &GuestVolatileSlice) -> Result<usize, io::Error>;
 
     fn wait_until_writable(&self);
 }
@@ -66,7 +68,7 @@ impl PortOutputLog {
 }
 
 impl PortOutput for PortOutputLog {
-    fn write_volatile(&mut self, buf: &VolatileSlice) -> Result<usize, io::Error> {
+    fn write_volatile(&mut self, buf: &GuestVolatileSlice) -> Result<usize, io::Error> {
         self.buf.write_volatile(buf).map_err(io::Error::other)?;
 
         let mut start = 0;

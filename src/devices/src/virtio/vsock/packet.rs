@@ -22,7 +22,7 @@ use std::os::raw::c_char;
 use std::result;
 
 use utils::byte_order;
-use vm_memory::{self, Address, GuestAddress, GuestMemory, GuestMemoryError};
+use vm_memory::{self, Address, GuestAddress, GuestMemory, GuestMemoryError, GuestMemoryMmap};
 
 use super::super::DescriptorChain;
 use super::defs;
@@ -188,6 +188,30 @@ pub struct VsockPacket {
     buf: Option<*mut u8>,
     buf_size: usize,
     owned_buf: Option<Vec<u8>>,
+    /// Guest memory and writable descriptor ranges for RX packets so `Drop`
+    /// marks modified pages dirty strictly after all writes complete.
+    rx_dirty_mem: Option<GuestMemoryMmap>,
+    rx_dirty_hdr: Option<(GuestAddress, usize)>,
+    rx_dirty_buf: Option<(GuestAddress, usize)>,
+    hdr_mut_touched: bool,
+    buf_mut_touched: bool,
+}
+
+impl Drop for VsockPacket {
+    fn drop(&mut self) {
+        if let Some(mem) = &self.rx_dirty_mem {
+            if self.hdr_mut_touched
+                && let Some((addr, len)) = self.rx_dirty_hdr
+            {
+                crate::virtio::mark_guest_range_dirty(mem, addr, len);
+            }
+            if self.buf_mut_touched
+                && let Some((addr, len)) = self.rx_dirty_buf
+            {
+                crate::virtio::mark_guest_range_dirty(mem, addr, len);
+            }
+        }
+    }
 }
 
 fn get_host_address<T: GuestMemory>(
@@ -222,6 +246,11 @@ impl VsockPacket {
             buf: None,
             buf_size: 0,
             owned_buf: None,
+            rx_dirty_mem: None,
+            rx_dirty_hdr: None,
+            rx_dirty_buf: None,
+            hdr_mut_touched: false,
+            buf_mut_touched: false,
         };
         let pkt_len = pkt.len();
 
@@ -348,6 +377,11 @@ impl VsockPacket {
             buf: None,
             buf_size: 0,
             owned_buf: None,
+            rx_dirty_mem: Some(head.mem.clone()),
+            rx_dirty_hdr: Some((head.addr, VSOCK_PKT_HDR_SIZE)),
+            rx_dirty_buf: None,
+            hdr_mut_touched: false,
+            buf_mut_touched: false,
         };
 
         // Starting from Linux 6.2 the virtio-vsock driver can use a single descriptor for both
@@ -363,6 +397,7 @@ impl VsockPacket {
                 get_host_address(head.mem, buf_addr, pkt.buf_size)
                     .map_err(VsockError::GuestMemoryMmap)?,
             );
+            pkt.rx_dirty_buf = Some((buf_addr, pkt.buf_size));
         } else {
             let buf_desc = head.next_descriptor().ok_or(VsockError::BufDescMissing)?;
 
@@ -371,6 +406,7 @@ impl VsockPacket {
                 get_host_address(buf_desc.mem, buf_desc.addr, pkt.buf_size)
                     .map_err(VsockError::GuestMemoryMmap)?,
             );
+            pkt.rx_dirty_buf = Some((buf_desc.addr, pkt.buf_size));
         }
 
         Ok(pkt)
@@ -385,6 +421,7 @@ impl VsockPacket {
 
     /// Provides in-place, byte-slice, mutable access to the vsock packet header.
     pub fn hdr_mut(&mut self) -> &mut [u8] {
+        self.hdr_mut_touched = true;
         // This is safe since bound checks have already been performed when creating the packet
         // from the virtq descriptor.
         unsafe { std::slice::from_raw_parts_mut(self.hdr, VSOCK_PKT_HDR_SIZE) }
@@ -427,6 +464,7 @@ impl VsockPacket {
         if let Some(ref mut owned) = self.owned_buf {
             Some(owned.as_mut_slice())
         } else {
+            self.buf_mut_touched = true;
             self.buf.map(|ptr| {
                 // This is safe since bound checks have already been performed when creating the
                 // packet from the virtq descriptor.

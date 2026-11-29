@@ -204,13 +204,13 @@ mod tests {
         use vm_memory::{GuestAddress, GuestMemoryMmap};
         let mut state = MemoryState::new(BASE, 0x10000, 0x1000).unwrap();
         state.request_growth(0x1000, 0x3000).unwrap();
-        let missing = GuestMemoryMmap::<()>::from_ranges(&[
+        let missing = GuestMemoryMmap::from_ranges(&[
             (GuestAddress(BASE), 0x1000),
             (GuestAddress(BASE + 0x2000), 0x1000),
         ])
         .unwrap();
         assert!(state.validate_backing(&missing).is_err());
-        let complete = GuestMemoryMmap::<()>::from_ranges(&[
+        let complete = GuestMemoryMmap::from_ranges(&[
             (GuestAddress(BASE), 0x1000),
             (GuestAddress(BASE + 0x1000), 0x2000),
         ])

@@ -1658,6 +1658,7 @@ pub fn rebase_guest_memory_private(parent: &GuestMemoryMmap) -> io::Result<()> {
                 "MAP_FIXED guest RAM rebase returned a different address",
             ));
         }
+        devices::virtio::record_untracked_memory_mutation();
     }
 
     // No writable shared mapping remains. Make the fork generation immutable

@@ -1040,6 +1040,11 @@ fn rebase_extents<'a>(
             }
             map_extent_data(base, extent, false)?;
         }
+        devices::virtio::record_guest_range_untracked_mutation(
+            memory,
+            GuestAddress(gpa + extent.start as u64),
+            extent.end - extent.start,
+        );
         count += 1;
     }
     Ok(count)
