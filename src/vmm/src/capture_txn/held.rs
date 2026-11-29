@@ -531,6 +531,16 @@ impl Vmm {
 
     pub fn held_capture_control(&mut self, verb: &str, arguments: &str) -> Result<String, String> {
         let (token, fields) = Token::parse(arguments)?;
+        if let ("CAPTURE_PREPARE", ["parked", session, nonce]) = (verb, fields.as_slice()) {
+            let standby = Token::parse_fields(Some(session), Some(nonce))?;
+            return self.held_capture_control_with_backend(
+                verb,
+                token,
+                &["parked"],
+                RamBackend::Native,
+                Some(standby),
+            );
+        }
         self.held_capture_control_with_backend(verb, token, &fields, RamBackend::Native, None)
     }
 

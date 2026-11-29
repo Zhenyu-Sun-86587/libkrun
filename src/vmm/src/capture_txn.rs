@@ -229,7 +229,7 @@ impl Vmm {
         let standby_blocker = self.standby_profile(&inventory).err();
         let mut reply = serde_json::json!({"protocol":"CaptureControl/1","devices":inventory,"source_disposition":disposition,
             "last_session":last_session, "guest_gate":gate_phase, "measured_helper":measured,"standby_blocker":standby_blocker,
-            "stop_barrier":stop_supported});
+            "stop_barrier":stop_supported,"separate_native_standby_scope":true});
         if self.kernel_cow_ram
             && crate::kernel_cow::RamLayout::from_fixed_memory(&self.guest_memory).is_ok()
         {
