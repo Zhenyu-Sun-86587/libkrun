@@ -531,6 +531,9 @@ pub struct Vmm {
     demand_pager: Option<demand_paging::DemandPager>,
     #[cfg(target_os = "linux")]
     layered_ram: Option<layered_restore::Generation>,
+    // Newly adopted RAM is still mapped densely over the original memfd.
+    #[cfg(target_os = "linux")]
+    layered_ram_needs_full_rebase: bool,
     #[cfg(target_os = "linux")]
     layered_device_regions: Vec<u64>,
     #[cfg(target_os = "linux")]
@@ -729,6 +732,7 @@ fn paused_vm_with_failed_ram_mapping_cannot_capture_or_rearm() {
         cpu_growth_progress: cpu_growth::CpuGrowthProgress::default(),
         demand_pager: None,
         layered_ram: None,
+        layered_ram_needs_full_rebase: false,
         layered_device_regions: Vec::new(),
         layered_exports: Vec::new(),
         ram_remap_failure: Some("partial mapping installation".into()),
@@ -882,27 +886,51 @@ impl Vmm {
     }
 
     #[cfg(target_os = "linux")]
-    fn capture_layered_ram_within(&mut self, limits: layered_restore::CompactLimits) -> Result<Option<layered_restore::Generation>> {
+    fn capture_layered_ram_within(
+        &mut self,
+        limits: layered_restore::CompactLimits,
+    ) -> Result<Option<layered_restore::Generation>> {
         self.ensure_ram_mapping_valid()?;
         let Some(current) = &self.layered_ram else {
             return Ok(None);
         };
-        let (next, copied) = current
+        let scan_started = Instant::now();
+        let capture = current
             .capture_quiesced_within(&self.guest_memory, &self.layered_device_regions, limits)
             .map_err(|error| Error::Snapshot(format!("capture modified RAM pages: {error}")))?;
-        if let Err(error) =
-            next.rebase_quiesced_excluding(&self.guest_memory, &self.layered_device_regions)
-        {
-            self.ram_remap_failure = Some(error.to_string());
-            // Keep the complete captured backing even if installation stopped
-            // partway through. Neither resume nor another capture may inspect
-            // the partially replaced mappings as a valid generation.
-            self.layered_ram = Some(next);
-            return Err(Error::Snapshot(format!(
-                "install captured RAM generation: {error}; VM remains stopped"
-            )));
-        }
-        log::debug!("captured layered RAM generation: {copied} private bytes copied");
+        let remap_started = Instant::now();
+        // Preserve the full installation for dense adoption and demand-paged
+        // restores. Sparse Native generations can keep all unchanged ranges.
+        let full_rebase = self.layered_ram_needs_full_rebase || self.demand_pager.is_some();
+        let rebase = if full_rebase {
+            capture.generation.rebase_quiesced_excluding(
+                &self.guest_memory,
+                &self.layered_device_regions,
+            )
+        } else {
+            capture.rebase_quiesced(&self.guest_memory, &self.layered_device_regions)
+        };
+        let remapped = match rebase {
+            Ok(remapped) => remapped,
+            Err(error) => {
+                self.ram_remap_failure = Some(error.to_string());
+                // Keep the complete captured backing even if installation stopped
+                // partway through. Neither resume nor another capture may inspect
+                // the partially replaced mappings as a valid generation.
+                self.layered_ram = Some(capture.generation);
+                return Err(Error::Snapshot(format!(
+                    "install captured RAM generation: {error}; VM remains stopped"
+                )));
+            }
+        };
+        self.layered_ram_needs_full_rebase = false;
+        log::debug!(
+            "captured layered RAM: full_rebase={full_rebase} copied_bytes={} remapped_extents={remapped} capture_us={} remap_us={}",
+            capture.copied,
+            remap_started.duration_since(scan_started).as_micros(),
+            remap_started.elapsed().as_micros(),
+        );
+        let next = capture.generation;
         self.layered_ram = Some(next.clone());
         Ok(Some(next))
     }
@@ -931,6 +959,7 @@ impl Vmm {
         let base = layered_restore::Generation::from_sealed_memory(&self.guest_memory)
             .map_err(|error| Error::Snapshot(format!("adopt guest RAM generation: {error}")))?;
         self.layered_ram = Some(base);
+        self.layered_ram_needs_full_rebase = true;
         Ok(())
     }
     #[cfg(snapshot_supported)]

@@ -545,27 +545,18 @@ impl Generation {
 
     /// All vCPUs and device writers must be quiesced for the entire operation.
     pub fn capture_quiesced(&self, memory: &GuestMemoryMmap) -> io::Result<(Self, usize)> {
-        self.capture_quiesced_excluding(memory, &[])
-    }
-
-    /// Device-owned shared windows are restored by their device snapshot, not
-    /// by inspecting their page-table entries as if they were private RAM.
-    pub(crate) fn capture_quiesced_excluding(
-        &self,
-        memory: &GuestMemoryMmap,
-        excluded: &[u64],
-    ) -> io::Result<(Self, usize)> {
-        self.capture_quiesced_within(memory, excluded, CompactLimits::DEFAULT)
+        let capture = self.capture_quiesced_within(memory, &[], CompactLimits::DEFAULT)?;
+        Ok((capture.generation, capture.copied))
     }
 
     /// Capture with each private region given its share of `limits`, in
-    /// proportion to its size.
+    /// proportion to its size. Device-owned shared windows keep their mapping.
     pub(crate) fn capture_quiesced_within(
         &self,
         memory: &GuestMemoryMmap,
         excluded: &[u64],
         limits: CompactLimits,
-    ) -> io::Result<(Self, usize)> {
+    ) -> io::Result<CapturedGeneration> {
         self.validate_memory(memory, excluded)?;
         let private_len: u128 = self
             .regions
@@ -574,8 +565,9 @@ impl Generation {
             .map(|image| image.len as u128)
             .sum();
         let mut regions = Vec::new();
+        let mut deltas = Vec::new();
         let mut copied = 0_usize;
-        for image in &self.regions {
+        for (index, image) in self.regions.iter().enumerate() {
             if excluded.contains(&image.gpa) {
                 regions.push(image.clone());
                 continue;
@@ -584,12 +576,14 @@ impl Generation {
                 memory: memory.clone(),
                 image: image.clone(),
             };
-            let (next, bytes) =
-                instance.capture_quiesced_within(limits.share(image.len, private_len))?;
+            let next = instance.capture_quiesced_within(limits.share(image.len, private_len))?;
             copied = copied
-                .checked_add(bytes)
+                .checked_add(next.copied)
                 .ok_or_else(|| invalid("copied RAM size overflow"))?;
-            regions.push(next);
+            if let Some(delta) = next.delta {
+                deltas.push((index, delta));
+            }
+            regions.push(next.image);
         }
         let next = Self {
             regions,
@@ -597,32 +591,32 @@ impl Generation {
             verified_durable_file: self.verified_durable_file,
         };
         next.check_limits()?;
-        Ok((next, copied))
+        Ok(CapturedGeneration {
+            generation: next,
+            copied,
+            deltas,
+        })
     }
 
     /// Call only while every writer is stopped. On error the caller MUST NOT
     /// resume without recovering the mapping; some extents may already change.
     pub fn rebase_quiesced(&self, memory: &GuestMemoryMmap) -> io::Result<()> {
-        self.rebase_quiesced_excluding(memory, &[])
+        self.rebase_quiesced_excluding(memory, &[]).map(|_| ())
     }
 
     pub(crate) fn rebase_quiesced_excluding(
         &self,
         memory: &GuestMemoryMmap,
         excluded: &[u64],
-    ) -> io::Result<()> {
+    ) -> io::Result<usize> {
         self.validate_memory(memory, excluded)?;
+        let mut remapped = 0;
         for image in &self.regions {
-            if excluded.contains(&image.gpa) {
-                continue;
+            if !excluded.contains(&image.gpa) {
+                remapped += rebase_extents(memory, image.gpa, image.extents.iter())?;
             }
-            let mut instance = Instance {
-                memory: memory.clone(),
-                image: image.clone(),
-            };
-            instance.rebase_quiesced(image.clone())?;
         }
-        Ok(())
+        Ok(remapped)
     }
 
     /// Export logical bytes directly from retained backing, including explicit
@@ -987,10 +981,78 @@ fn data_runs(file: &File, offset: u64, len: usize, page: usize) -> io::Result<Ve
     Ok(runs)
 }
 
+pub(crate) struct CapturedGeneration {
+    pub(crate) generation: Generation,
+    pub(crate) copied: usize,
+    deltas: Vec<(usize, Arc<File>)>,
+}
+
+impl CapturedGeneration {
+    /// Install only the new delta extents, including zero overwrites and folded
+    /// clean runs. Unchanged extents already map the same bytes in the source.
+    /// Use the same device exclusions and quiesced mappings as the capture.
+    pub(crate) fn rebase_quiesced(
+        &self,
+        memory: &GuestMemoryMmap,
+        excluded: &[u64],
+    ) -> io::Result<usize> {
+        if self.deltas.is_empty() {
+            return Ok(0);
+        }
+        self.generation.validate_memory(memory, excluded)?;
+        let mut remapped = 0;
+        for (index, delta) in &self.deltas {
+            let image = &self.generation.regions[*index];
+            let changed = image
+                .extents
+                .iter()
+                .filter(|extent| Arc::ptr_eq(&extent.file, delta));
+            remapped += rebase_extents(memory, image.gpa, changed)?;
+        }
+        Ok(remapped)
+    }
+}
+
+// Requires stopped vCPUs and devices. Keep host addresses stable for KVM slots.
+// Any error may leave a partial installation, so the VMM cannot resume.
+fn rebase_extents<'a>(
+    memory: &GuestMemoryMmap,
+    gpa: u64,
+    extents: impl Iterator<Item = &'a Extent>,
+) -> io::Result<usize> {
+    let base = memory.get_host_address(GuestAddress(gpa)).unwrap();
+    let mut count = 0;
+    for extent in extents {
+        // SAFETY: this region owns the full reservation; writers are stopped
+        // and the new backing contains the captured bytes for the extent.
+        // Reset it to anonymous zeros before mapping the backing's data runs.
+        unsafe {
+            let result = libc::mmap(
+                base.add(extent.start).cast(),
+                extent.end - extent.start,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE,
+                -1,
+                0,
+            );
+            if result == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            map_extent_data(base, extent, false)?;
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
+struct RegionCapture {
+    image: Image,
+    copied: usize,
+    delta: Option<Arc<File>>,
+}
+
 impl Instance {
-    // Requires stopped vCPUs AND devices. Keep the original host addresses so
-    // KVM slots stay valid. If a mapping fails the caller must NOT resume;
-    // the VMM records that failure and refuses subsequent resume requests.
+    #[cfg(test)]
     fn rebase_quiesced(&mut self, image: Image) -> io::Result<()> {
         if image.len != self.image.len {
             return Err(io::Error::new(
@@ -998,30 +1060,7 @@ impl Instance {
                 "rebase size mismatch",
             ));
         }
-        let base = self
-            .memory
-            .get_host_address(GuestAddress(self.image.gpa))
-            .unwrap();
-        for extent in &image.extents {
-            // SAFETY: this instance owns the full reservation; all writers are
-            // stopped and each backing contains the captured bytes for its run.
-            // The extent is first reset to zero-filled anonymous memory, which
-            // is what its backing's holes hold, then its data is mapped over.
-            unsafe {
-                let result = libc::mmap(
-                    base.add(extent.start).cast(),
-                    extent.end - extent.start,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE,
-                    -1,
-                    0,
-                );
-                if result == libc::MAP_FAILED {
-                    return Err(io::Error::last_os_error());
-                }
-                map_extent_data(base, extent, false)?;
-            }
-        }
+        rebase_extents(&self.memory, self.image.gpa, image.extents.iter())?;
         self.image = image;
         Ok(())
     }
@@ -1030,7 +1069,8 @@ impl Instance {
     // views and excludes device-owned mappings before scanning page state.
     #[cfg(test)]
     fn capture_quiesced(&self) -> io::Result<(Image, usize)> {
-        self.capture_quiesced_within(CompactLimits::DEFAULT)
+        let capture = self.capture_quiesced_within(CompactLimits::DEFAULT)?;
+        Ok((capture.image, capture.copied))
     }
 
     /// Capture this instance's private pages into a new sealed delta. Each
@@ -1039,7 +1079,7 @@ impl Instance {
     /// past `limits.trigger` extents the shortest unchanged runs are folded
     /// into the delta as well until at most `limits.goal` remain, and past
     /// `limits.files` backing files the whole region is consolidated.
-    fn capture_quiesced_within(&self, limits: CompactLimits) -> io::Result<(Image, usize)> {
+    fn capture_quiesced_within(&self, limits: CompactLimits) -> io::Result<RegionCapture> {
         // A hardened VMM is not dumpable and cannot open its own page map;
         // fall back to the descriptor the embedder opened before hardening.
         let pagemap = crate::snapshot::open_own_pagemap()?;
@@ -1074,7 +1114,11 @@ impl Instance {
         };
         let dirty = private_page_ranges(&pagemap, base, self.image.len, page, &reads_as_image)?;
         if dirty.is_empty() && self.image.extents.len() <= limits.trigger {
-            return Ok((self.image.clone(), 0));
+            return Ok(RegionCapture {
+                image: self.image.clone(),
+                copied: 0,
+                delta: None,
+            });
         }
         let plan = plan_layout(&self.image.extents, &dirty);
         let mut folded = choose_folds(&plan, limits.trigger, limits.goal);
@@ -1150,14 +1194,15 @@ impl Instance {
                 plan.len()
             );
         }
-        Ok((
-            Image {
+        Ok(RegionCapture {
+            image: Image {
                 gpa: self.image.gpa,
                 len: self.image.len,
                 extents,
             },
             copied,
-        ))
+            delta,
+        })
     }
 }
 
@@ -2238,7 +2283,7 @@ fn repeated_branches_stay_within_the_extent_budget_and_exact() {
                 )
                 .unwrap();
         }
-        let (next, copied) = generation
+        let capture = generation
             .capture_quiesced_within(
                 &memory,
                 &[],
@@ -2249,8 +2294,10 @@ fn repeated_branches_stay_within_the_extent_budget_and_exact() {
                 },
             )
             .unwrap();
-        assert!(copied >= written.len() * page);
-        folded |= copied > written.len() * page;
+        assert!(capture.copied >= written.len() * page);
+        folded |= capture.copied > written.len() * page;
+        capture.rebase_quiesced(&memory, &[]).unwrap();
+        let next = capture.generation;
         let files: std::collections::HashSet<_> = next.regions[0]
             .extents
             .iter()
@@ -2262,7 +2309,6 @@ fn repeated_branches_stay_within_the_extent_budget_and_exact() {
             "round {round}: {} extents",
             next.regions[0].extents.len()
         );
-        next.rebase_quiesced(&memory).unwrap();
         ancestors.push((next.clone(), expected.clone()));
         generation = next;
     }
@@ -2314,13 +2360,13 @@ fn consolidation_preserves_contents_and_keeps_zero_pages_as_holes() {
         memory: memory.clone(),
         image: generation.regions[0].clone(),
     };
-    let (image, copied) = instance.capture_quiesced_within(limits).unwrap();
+    let capture = instance.capture_quiesced_within(limits).unwrap();
     let next = Generation {
-        regions: vec![image],
+        regions: vec![capture.image],
         #[cfg(feature = "blk")]
         verified_durable_file: false,
     };
-    assert_eq!(copied, PAGES * page);
+    assert_eq!(capture.copied, PAGES * page);
     assert_eq!(next.regions[0].extents.len(), 1);
     let delta = &next.regions[0].extents[0].file;
     assert!(!Arc::ptr_eq(delta, &generation.regions[0].extents[0].file));
@@ -3089,6 +3135,53 @@ fn unlinked_readonly_file_outlives_parents_and_generations() {
             .unwrap(),
         0x73
     );
+}
+
+#[test]
+fn capture_rebases_only_the_delta_and_keeps_old_generations() {
+    use crate::snapshot::MemoryRegionDesc;
+    let page = host_page_size();
+    let size = 16 * page;
+    let file = crate::builder::create_guest_ram_memfd(size).unwrap();
+    file.write_all_at(&vec![0x45; size], 0).unwrap();
+    let base = Generation::from_immutable_file(
+        &[MemoryRegionDesc {
+            gpa: 0,
+            len: size as u64,
+        }],
+        &file,
+    )
+    .unwrap();
+    let memory = base.restore().unwrap();
+    let changed = GuestAddress((7 * page) as u64);
+    let untouched = GuestAddress((11 * page) as u64);
+    let address = memory.get_host_address(changed).unwrap();
+    assert_eq!(memory.read_obj::<u8>(untouched).unwrap(), 0x45);
+
+    let clean = base
+        .capture_quiesced_within(&memory, &[], CompactLimits::HANDOFF)
+        .unwrap();
+    assert_eq!(clean.copied, 0);
+    assert_eq!(clean.rebase_quiesced(&memory, &[]).unwrap(), 0);
+
+    memory.write_slice(&vec![0; page], changed).unwrap();
+    let capture = clean
+        .generation
+        .capture_quiesced_within(&memory, &[], CompactLimits::HANDOFF)
+        .unwrap();
+    assert_eq!(capture.copied, page);
+    assert_eq!(capture.generation.regions[0].extents.len(), 3);
+    assert_eq!(capture.rebase_quiesced(&memory, &[]).unwrap(), 1);
+    assert_eq!(memory.get_host_address(changed).unwrap(), address);
+    assert_eq!(memory.read_obj::<u8>(changed).unwrap(), 0);
+    assert_eq!(memory.read_obj::<u8>(untouched).unwrap(), 0x45);
+
+    memory.write_obj(0x71_u8, changed).unwrap();
+    memory.write_obj(0x72_u8, untouched).unwrap();
+    let child = capture.generation.restore().unwrap();
+    assert_eq!(child.read_obj::<u8>(changed).unwrap(), 0);
+    assert_eq!(child.read_obj::<u8>(untouched).unwrap(), 0x45);
+    assert_eq!(base.restore().unwrap().read_obj::<u8>(changed).unwrap(), 0x45);
 }
 
 #[test]

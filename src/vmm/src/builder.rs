@@ -1697,6 +1697,8 @@ fn build_microvm_with_memory(
         #[cfg(target_os = "linux")]
         layered_ram: restore_layered_ram,
         #[cfg(target_os = "linux")]
+        layered_ram_needs_full_rebase: false,
+        #[cfg(target_os = "linux")]
         layered_exports: Vec::new(),
         #[cfg(target_os = "linux")]
         layered_device_regions: _shm_manager
