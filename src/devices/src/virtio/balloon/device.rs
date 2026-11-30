@@ -88,6 +88,9 @@ pub struct Balloon {
     /// reports right after a reclaim pulse are handed back even where they
     /// would otherwise stay resident (see `release_reported_pages`).
     last_reclaim: Option<std::time::Instant>,
+    /// Automatic free-page reports still complete during migration precopy,
+    /// but their contents must stay mapped until the dirty epoch ends.
+    precopy_keep_reported_until: Option<std::time::Instant>,
     /// Free page hinting round in progress, see `start_free_page_hint`.
     hint: FreePageHint,
 }
@@ -180,12 +183,23 @@ impl Balloon {
             stats_pending_ack: None,
             stats_last_request: None,
             last_reclaim: None,
+            precopy_keep_reported_until: None,
             hint: FreePageHint::default(),
         })
     }
 
     pub fn id(&self) -> &str {
         defs::BALLOON_DEV_ID
+    }
+
+    /// Suspend opportunistic discard on the free-page reporting queue for the
+    /// duration of a dirty epoch. Explicit inflate and hint operations still
+    /// use their normal tracking and taint paths.
+    pub fn keep_reported_pages_during_precopy(&mut self, keep: bool) {
+        // A lost Worker must not permanently disable opportunistic reclaim.
+        // Discards after this bound once again taint any remaining epoch.
+        self.precopy_keep_reported_until =
+            keep.then(|| std::time::Instant::now() + std::time::Duration::from_secs(60));
     }
 
     /// Capture runtime state for checkpoint/fork. Both vCPUs and device event
@@ -415,7 +429,10 @@ impl Balloon {
             let reclaiming = self
                 .last_reclaim
                 .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(120));
-            if reclaiming || release_reported_pages() {
+            let keep = self
+                .precopy_keep_reported_until
+                .is_some_and(|until| std::time::Instant::now() < until);
+            if !keep && (reclaiming || release_reported_pages()) {
                 for desc in head.into_iter() {
                     // Must happen before this report is acked via add_used below.
                     release_guest_range(mem, desc.addr.0, desc.len as u64);
@@ -1379,6 +1396,45 @@ mod checkpoint_quiescence_tests {
             event.read().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn precopy_acks_free_page_reports_without_discarding_guest_ram() {
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let (mut balloon, rings) = active_balloon(&memory);
+        let page = GuestAddress(0x10000);
+        let region = memory.find_region(page).unwrap();
+        let before = region.region_bitmap().untracked_mutations();
+        memory.write_obj(0x12345678u32, page).unwrap();
+        rings[FRQ_INDEX].dtable[0].addr.set(page.raw_value());
+        rings[FRQ_INDEX].dtable[0].len.set(4096);
+        rings[FRQ_INDEX].avail.ring[0].set(0);
+        rings[FRQ_INDEX].avail.idx.set(1);
+
+        balloon.keep_reported_pages_during_precopy(true);
+        assert!(balloon.process_frq());
+        assert_eq!(rings[FRQ_INDEX].used.idx.get(), 1);
+        assert_eq!(memory.read_obj::<u32>(page).unwrap(), 0x12345678);
+        assert_eq!(region.region_bitmap().untracked_mutations(), before);
+
+        balloon.keep_reported_pages_during_precopy(false);
+        rings[FRQ_INDEX].avail.ring[1].set(0);
+        rings[FRQ_INDEX].avail.idx.set(2);
+        assert!(balloon.process_frq());
+        assert_eq!(rings[FRQ_INDEX].used.idx.get(), 2);
+        assert_eq!(memory.read_obj::<u32>(page).unwrap(), 0);
+        assert_eq!(region.region_bitmap().untracked_mutations(), before + 1);
+
+        // A Worker that disappears before it can abort the epoch cannot
+        // leave the device's ordinary free page reporting disabled forever.
+        balloon.precopy_keep_reported_until = Some(std::time::Instant::now());
+        memory.write_obj(0x12345678u32, page).unwrap();
+        rings[FRQ_INDEX].avail.ring[2].set(0);
+        rings[FRQ_INDEX].avail.idx.set(3);
+        assert!(balloon.process_frq());
+        assert_eq!(memory.read_obj::<u32>(page).unwrap(), 0);
+        assert_eq!(region.region_bitmap().untracked_mutations(), before + 2);
     }
 
     #[test]

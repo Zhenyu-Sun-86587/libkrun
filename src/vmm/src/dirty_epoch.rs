@@ -429,6 +429,12 @@ impl Vmm {
         for region in self.guest_memory.iter() {
             region.region_bitmap().disable_and_reset();
         }
+        if let Some(balloon) = &self.balloon {
+            balloon
+                .lock()
+                .unwrap()
+                .keep_reported_pages_during_precopy(false);
+        }
     }
 
     fn current_region_untracked_counts(&self) -> Vec<u64> {
@@ -586,6 +592,17 @@ impl Vmm {
         let total_chunks = (total_ram_bytes as usize).div_ceil(CHUNK_SIZE);
 
         let manual_protect = self.vm.enable_manual_dirty_log_protect();
+
+        // The guest can report free pages while idle, including during the
+        // first baseline read. A discard bypasses KVM dirty logging. Hold the
+        // device lock to finish any in-flight discard before taking the taint
+        // baseline, then acknowledge new reports without changing RAM.
+        if let Some(balloon) = &self.balloon {
+            balloon
+                .lock()
+                .unwrap()
+                .keep_reported_pages_during_precopy(true);
+        }
 
         // Snapshot untracked counters BEFORE enabling bitmaps so any mutation
         // from this instant onward is guaranteed to be detected.
