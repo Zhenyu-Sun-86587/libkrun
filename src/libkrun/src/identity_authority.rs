@@ -80,6 +80,33 @@ pub unsafe extern "C" fn krun_set_guest_target_authority_v1(
     0
 }
 
+/// # Safety
+/// The caller keeps its open, nonblocking eventfd until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn krun_set_guest_target_event_v1(ctx_id: u32, fd: i32) -> i32 {
+    let mut contexts = CTX_MAP.lock().unwrap();
+    let Some(ctx) = contexts.get_mut(&ctx_id) else {
+        return -libc::ENOENT;
+    };
+    if ctx.target_authority.is_none() || ctx.vmr.guest_target_event.is_some() {
+        return -libc::EINVAL;
+    }
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return -io::Error::last_os_error().raw_os_error().unwrap_or(libc::EBADF);
+    }
+    let event = unsafe { OwnedFd::from_raw_fd(dup) };
+    let kind = std::fs::read_link(format!("/proc/self/fd/{dup}"));
+    let flags = unsafe { libc::fcntl(dup, libc::F_GETFL) };
+    if !kind.is_ok_and(|kind| kind == std::path::Path::new("anon_inode:[eventfd]"))
+        || flags < 0 || flags & libc::O_NONBLOCK == 0
+    {
+        return -libc::EINVAL;
+    }
+    ctx.vmr.guest_target_event = Some(Arc::new(event));
+    0
+}
+
 pub fn serve(socket: UnixDatagram, vmm: Arc<Mutex<vmm::Vmm>>) -> io::Result<()> {
     std::thread::Builder::new()
         .name("krun identity".into())

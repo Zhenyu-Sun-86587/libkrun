@@ -1311,6 +1311,10 @@ int32_t krun_set_guest_target_authority_v1(uint32_t ctx_id, int fd,
                                          const uint8_t anchor[16],
                                          const uint8_t context_digest[32], uint64_t epoch);
 
+/* Attach a nonblocking eventfd to the configured Guest target authority.
+ * Wakes the Worker when Guest identity or release evidence may be ready. */
+int32_t krun_set_guest_target_event_v1(uint32_t ctx_id, int fd);
+
 /* Require the measured static helper before freezing Guest userspace. */
 int32_t krun_set_guest_identity_helper_v1(uint32_t ctx_id, const uint8_t *digest, size_t length);
 

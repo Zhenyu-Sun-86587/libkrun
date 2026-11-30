@@ -1881,6 +1881,7 @@ fn build_microvm_with_memory(
         let mut gate =
             devices::virtio::guest_gate::GuestGate::with_helper(vm_resources.guest_identity_helper);
         gate.provision_target(vm_resources.guest_target);
+        gate.set_target_event(vm_resources.guest_target_event.clone());
         let gate = Arc::new(Mutex::new(gate));
         attach_mmio_device(&mut vmm, "guest-gate".into(), intc.clone(), gate.clone())
             .map_err(StartMicrovmError::RegisterGuestGate)?;

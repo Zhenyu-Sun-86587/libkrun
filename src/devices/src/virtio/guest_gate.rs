@@ -80,6 +80,7 @@ pub struct GuestGate {
     helper_digest: Option<[u8; 32]>,
     target_scope: Option<TargetScope>,
     target_bound: bool,
+    target_event: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
     target_session: u32,
     target_done: bool,
     identity_frame: [u8; 256],
@@ -100,6 +101,7 @@ impl Default for GuestGate {
             helper_digest: None,
             target_scope: None,
             target_bound: false,
+            target_event: None,
             target_session: 1,
             target_done: false,
             identity_frame: [0; 256],
@@ -126,6 +128,10 @@ impl GuestGate {
 
     pub fn provision_target(&mut self, scope: Option<TargetScope>) {
         self.target_scope = scope;
+    }
+
+    pub fn set_target_event(&mut self, event: Option<std::sync::Arc<std::os::fd::OwnedFd>>) {
+        self.target_event = event;
     }
 
     pub fn parked(&self, number: u32, nonce: u128) -> bool {
@@ -375,11 +381,19 @@ impl GuestGate {
                 s.phase.wire()
             );
         }
+        let target_advanced = matches!(next, Phase::IdentityReady | Phase::FailedHeld)
+            || s.phase == Phase::Activating && next == Phase::Released;
         if s.phase == Phase::Activating && next == Phase::Released {
             self.target_done = true;
         }
         s.phase = next;
         s.error = error;
+        if target_advanced && let Some(event) = &self.target_event {
+            use std::os::fd::AsRawFd;
+            let value = 1u64.to_ne_bytes();
+            // This optional, nonblocking event never carries authority.
+            unsafe { libc::write(event.as_raw_fd(), value.as_ptr().cast(), value.len()) };
+        }
     }
 }
 

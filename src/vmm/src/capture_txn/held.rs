@@ -56,9 +56,11 @@ enum Phase {
 enum RamBackend {
     Native,
     KernelCow,
+    DisksOnly,
 }
 
 enum CapturePoint {
+    DisksOnly,
     Native(Arc<HeldExport>),
     KernelCow {
         export: Arc<HeldKernelCowExport>,
@@ -386,22 +388,7 @@ impl Vmm {
         from_standby: bool,
         kernel_ram: Option<RamLayout>,
     ) -> Result<CapturePoint, String> {
-        self.mmio_device_manager.quiesce_devices();
-        self.devices_quiesced = true;
-        self.mmio_device_manager.validate_standby_boundary()?;
-        if managed {
-            let preserve = self
-                .capture_control
-                .capture
-                .as_ref()
-                .unwrap()
-                .preserve_credential_relay;
-            let fenced = self.mmio_device_manager
-                .with_vsock(|vsock| vsock.fence_parked_source(preserve))?;
-            if preserve && fenced.is_none() {
-                return Err("source credential relay disappeared before the capture".into());
-            }
-        }
+        self.quiesce_capture(managed)?;
         let inventory = self.mmio_device_manager.capture_inventory()?;
         let vcpu_states = self.save_vcpu_states().map_err(|e| e.to_string())?;
         if vcpu_states.iter().any(|v| v.runs_nested_guest()) {
@@ -538,17 +525,40 @@ impl Vmm {
         })))
     }
 
+    fn quiesce_capture(&mut self, managed: bool) -> Result<(), String> {
+        self.mmio_device_manager.quiesce_devices();
+        self.devices_quiesced = true;
+        self.mmio_device_manager.validate_standby_boundary()?;
+        if managed {
+            let preserve = self
+                .capture_control
+                .capture
+                .as_ref()
+                .unwrap()
+                .preserve_credential_relay;
+            let fenced = self.mmio_device_manager
+                .with_vsock(|vsock| vsock.fence_parked_source(preserve))?;
+            if preserve && fenced.is_none() {
+                return Err("source credential relay disappeared before the capture".into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn held_capture_control(&mut self, verb: &str, arguments: &str) -> Result<String, String> {
         let (token, fields) = Token::parse(arguments)?;
-        if let ("CAPTURE_PREPARE", ["parked", session, nonce]) = (verb, fields.as_slice()) {
-            let standby = Token::parse_fields(Some(session), Some(nonce))?;
-            return self.held_capture_control_with_backend(
-                verb,
-                token,
-                &["parked"],
-                RamBackend::Native,
-                Some(standby),
-            );
+        if verb == "CAPTURE_PREPARE" {
+            let (backend, tail) = match fields.as_slice() {
+                ["parked", tail @ ..] => (RamBackend::Native, tail),
+                ["parked-disks", tail @ ..] => (RamBackend::DisksOnly, tail),
+                _ => return self.held_capture_control_with_backend(verb, token, &fields, RamBackend::Native, None),
+            };
+            let standby = match tail {
+                [] => None,
+                [session, nonce] => Some(Token::parse_fields(Some(session), Some(nonce))?),
+                _ => return Err("EINVAL expected an optional original Standby scope".into()),
+            };
+            return self.held_capture_control_with_backend(verb, token, &["parked"], backend, standby);
         }
         self.held_capture_control_with_backend(verb, token, &fields, RamBackend::Native, None)
     }
@@ -658,6 +668,7 @@ impl Vmm {
             self.standby_profile(&self.mmio_device_manager.capture_inventory()?)
                 .map_err(|e| format!("ENOTSUP {e}"))?;
             let kernel_ram = match backend {
+                RamBackend::DisksOnly => None,
                 RamBackend::Native => {
                     if !self.has_layered_ram() {
                         let regions = snapshot::memfd_region_descs(&self.guest_memory);
@@ -711,7 +722,12 @@ impl Vmm {
                 return Err(format!("EIO pause: {e}"));
             }
             self.capture_control.capture.as_mut().unwrap().phase = Phase::FailedHeld;
-            match self.capture_boundary(token, managed, from_standby, kernel_ram) {
+            let boundary = if backend == RamBackend::DisksOnly {
+                self.quiesce_capture(managed).map(|()| CapturePoint::DisksOnly)
+            } else {
+                self.capture_boundary(token, managed, from_standby, kernel_ram)
+            };
+            match boundary {
                 Ok(point) => {
                     let record = self.capture_control.capture.as_mut().unwrap();
                     record.point = Some(point);
@@ -746,7 +762,7 @@ impl Vmm {
                 return Err("EBUSY no stable parked capture export to drop".into());
             }
             match record.backend {
-                RamBackend::Native => record.point = None,
+                RamBackend::Native | RamBackend::DisksOnly => record.point = None,
                 RamBackend::KernelCow
                     if matches!(
                         record.point,
