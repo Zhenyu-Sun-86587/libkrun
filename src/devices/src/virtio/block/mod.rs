@@ -7,6 +7,8 @@ pub mod lazy;
 #[cfg(target_os = "linux")]
 pub mod managed;
 #[cfg(target_os = "linux")]
+mod managed_storage;
+#[cfg(target_os = "linux")]
 pub mod range;
 mod worker;
 

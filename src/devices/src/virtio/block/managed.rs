@@ -2,6 +2,8 @@
 //! Block devices with an explicit Worker-owned closure of open files.
 
 use super::device::{DiskBackend, DiskProperties, PreparedDiskPivot, disk_backend};
+use super::managed_storage::GuardedStorage;
+pub use super::managed_storage::StorageFloor;
 use super::range::{ManagedRange, RemoteStorage};
 use super::{Block, BlockIoEngine, CacheType, ImageType, SECTOR_SIZE, SyncMode};
 use imago::{DynStorage, FormatAccess, Storage, file::File as ImageFile, qcow2::Qcow2, raw::Raw};
@@ -31,6 +33,7 @@ pub(crate) struct ManagedDiskState {
     writer: Option<File>,
     identities: Vec<(u64, u64)>,
     ranges: HashMap<String, ManagedRange>,
+    floor: Option<StorageFloor>,
 }
 
 pub struct ManagedLayer {
@@ -127,7 +130,11 @@ fn open_qcow2(storage: StorageFile, writable: bool, backing: Backing) -> io::Res
     Ok(image)
 }
 
-fn open_layers(layers: Vec<ManagedLayer>, writable: bool) -> io::Result<(Arc<DiskBackend>, usize)> {
+fn open_layers(
+    layers: Vec<ManagedLayer>,
+    writable: bool,
+    floor: Option<StorageFloor>,
+) -> io::Result<(Arc<DiskBackend>, usize)> {
     let mut layers = layers.into_iter();
     let top = layers
         .next()
@@ -139,9 +146,14 @@ fn open_layers(layers: Vec<ManagedLayer>, writable: bool) -> io::Result<(Arc<Dis
         let access = read_only_backing(layer, parent)?;
         parent = Some((id, format, access));
     }
-    let (storage, discard): (StorageFile, usize) = match top.range {
-        Some(range) => (Box::new(RemoteStorage::new(range, top.file)), 4096),
-        None => {
+    let (storage, discard): (StorageFile, usize) = match (top.range, floor.filter(|_| writable)) {
+        (Some(range), _) => (Box::new(RemoteStorage::new(range, top.file)), 4096),
+        (None, Some(floor)) => {
+            let file = GuardedStorage::new(top.file, floor)?;
+            let discard = file.discard_align();
+            (Box::new(file), discard)
+        }
+        (None, None) => {
             let file = ImageFile::try_from(top.file)?;
             let discard = file.discard_align();
             (Box::new(file), discard)
@@ -164,7 +176,11 @@ fn open_layers(layers: Vec<ManagedLayer>, writable: bool) -> io::Result<(Arc<Dis
 }
 
 impl ManagedDiskState {
-    fn prepare(attachment: ManagedAttachment, layers: &[ManagedLayer]) -> io::Result<Self> {
+    fn prepare(
+        attachment: ManagedAttachment,
+        layers: &[ManagedLayer],
+        floor: Option<StorageFloor>,
+    ) -> io::Result<Self> {
         let writable = attachment.writable_head_id.is_some();
         let top = layers
             .first()
@@ -203,6 +219,7 @@ impl ManagedDiskState {
             attachment,
             writer,
             identities,
+            floor,
             ranges: layers
                 .iter()
                 .filter_map(|layer| {
@@ -221,11 +238,19 @@ impl Block {
         attachment: ManagedAttachment,
         layers: Vec<ManagedLayer>,
     ) -> io::Result<Self> {
-        let state = ManagedDiskState::prepare(attachment, &layers)?;
+        Self::from_managed_fds_with_floor(attachment, layers, None)
+    }
+
+    pub fn from_managed_fds_with_floor(
+        attachment: ManagedAttachment,
+        layers: Vec<ManagedLayer>,
+        floor: Option<StorageFloor>,
+    ) -> io::Result<Self> {
+        let state = ManagedDiskState::prepare(attachment, &layers, floor)?;
         let writable = state.writer.is_some();
         let top = &layers[0];
         let image_id = DiskProperties::build_disk_image_id(&top.file);
-        let (backend, discard) = open_layers(layers, writable)?;
+        let (backend, discard) = open_layers(layers, writable, floor)?;
         if backend.size() != state.attachment.capacity_bytes {
             return Err(invalid("block image capacity differs from the attachment"));
         }
@@ -286,7 +311,7 @@ impl Block {
                 layer.range = Some(range.clone());
             }
         }
-        let state = ManagedDiskState::prepare(attachment, &layers)?;
+        let state = ManagedDiskState::prepare(attachment, &layers, current.floor)?;
         let next = &state.attachment;
         if next.device_id != old.device_id
             || next.attachment_id != old.attachment_id
@@ -304,7 +329,7 @@ impl Block {
                 "managed pivot does not extend the exact current block closure",
             ));
         }
-        let (disk_image, _) = open_layers(layers, true)?;
+        let (disk_image, _) = open_layers(layers, true, current.floor)?;
         if disk_image.size() != old.capacity_bytes {
             return Err(invalid("managed pivot changes the disk capacity"));
         }

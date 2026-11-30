@@ -1,7 +1,7 @@
 // Copyright 2026. SPDX-License-Identifier: Apache-2.0
 
 use super::{CTX_MAP, KRUN_SUCCESS, set_last_error};
-use devices::virtio::block::managed::{ManagedAttachment, ManagedLayer};
+use devices::virtio::block::managed::{ManagedAttachment, ManagedLayer, StorageFloor};
 use devices::virtio::block::range::ManagedRange;
 use devices::virtio::block::{Block, ImageType};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -66,6 +66,7 @@ unsafe fn identifier(id: *const c_char) -> io::Result<String> {
 unsafe fn prepare_specs(
     specs: &[KrunManagedBlockV1],
     ranges: &HashMap<String, ManagedRange>,
+    floor: Option<StorageFloor>,
 ) -> io::Result<VecDeque<Arc<Mutex<Block>>>> {
     let mut devices = HashSet::new();
     let mut attachments = HashSet::new();
@@ -157,7 +158,7 @@ unsafe fn prepare_specs(
                 file,
             });
         }
-        let block = Block::from_managed_fds(
+        let block = Block::from_managed_fds_with_floor(
             ManagedAttachment {
                 attachment_id,
                 device_id,
@@ -174,6 +175,7 @@ unsafe fn prepare_specs(
                     .collect(),
             },
             layers,
+            floor,
         )?;
         blocks.push_back(Arc::new(Mutex::new(block)));
     }
@@ -200,7 +202,7 @@ pub unsafe extern "C" fn krun_attach_block_set_v1(
         return -libc::EINVAL;
     }
     let specs = unsafe { std::slice::from_raw_parts(specs, count) };
-    let ranges = {
+    let (ranges, floor) = {
         let mut contexts = CTX_MAP.lock().unwrap();
         let Some(cfg) = contexts.get_mut(&ctx_id) else {
             return -libc::ENOENT;
@@ -213,9 +215,9 @@ pub unsafe extern "C" fn krun_attach_block_set_v1(
             return -libc::EINVAL;
         }
         cfg.managed_block_preparing = true;
-        cfg.managed_block_ranges.clone()
+        (cfg.managed_block_ranges.clone(), cfg.managed_storage_floor)
     };
-    let blocks = unsafe { prepare_specs(specs, &ranges) };
+    let blocks = unsafe { prepare_specs(specs, &ranges, floor) };
     let mut contexts = CTX_MAP.lock().unwrap();
     let Some(cfg) = contexts.get_mut(&ctx_id) else {
         return -libc::ENOENT;
@@ -233,6 +235,28 @@ pub unsafe extern "C" fn krun_attach_block_set_v1(
     }
     cfg.managed_block_ranges.clear();
     cfg.vmr.block.list = blocks;
+    KRUN_SUCCESS
+}
+
+/// Configure the physical floor before attaching this context's managed disks.
+#[unsafe(no_mangle)]
+pub extern "C" fn krun_set_managed_storage_floor_v1(ctx_id: u32, bytes: u64, percent: u64) -> i32 {
+    let floor = match StorageFloor::new(bytes, percent) {
+        Ok(floor) => floor,
+        Err(error) => return -error.raw_os_error().unwrap_or(libc::EINVAL),
+    };
+    let mut contexts = CTX_MAP.lock().unwrap();
+    let Some(cfg) = contexts.get_mut(&ctx_id) else {
+        return -libc::ENOENT;
+    };
+    if cfg.managed_block_preparing
+        || !cfg.block_cfgs.is_empty()
+        || !cfg.vmr.block.list.is_empty()
+        || cfg.snapshot_dir.is_some()
+    {
+        return -libc::EINVAL;
+    }
+    cfg.managed_storage_floor = Some(floor);
     KRUN_SUCCESS
 }
 

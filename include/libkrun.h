@@ -308,6 +308,14 @@ int32_t krun_set_managed_block_range_v1(uint32_t ctx_id,
                                        int32_t connected_fd,
                                        uint64_t member_bytes);
 
+/* Require the larger of the absolute and percentage free-space floors on
+ * each managed writer's filesystem. The percentage is an integer from 0
+ * through 100. Set at least one nonzero floor before attaching the block set.
+ */
+int32_t krun_set_managed_storage_floor_v1(uint32_t ctx_id,
+                                         uint64_t bytes,
+                                         uint64_t percent);
+
 int32_t krun_attach_block_set_v1(uint32_t ctx_id,
                                   const struct krun_managed_block_v1 *specs,
                                   size_t count);

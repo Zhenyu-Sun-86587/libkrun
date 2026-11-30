@@ -250,6 +250,8 @@ struct ContextConfig {
     #[cfg(all(target_os = "linux", feature = "blk", not(feature = "tee")))]
     managed_block_ranges: HashMap<String, devices::virtio::block::range::ManagedRange>,
     #[cfg(all(target_os = "linux", feature = "blk", not(feature = "tee")))]
+    managed_storage_floor: Option<devices::virtio::block::managed::StorageFloor>,
+    #[cfg(all(target_os = "linux", feature = "blk", not(feature = "tee")))]
     managed_block_preparing: bool,
     #[cfg(feature = "blk")]
     block_root: Option<BlockRootConfig>,
