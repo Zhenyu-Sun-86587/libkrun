@@ -262,7 +262,6 @@ impl Vsock {
         self.awaiting_transport_reset_ack = false;
         self.muxer.release_rx_after_transport_reset();
         if let Some(event) = &self.target_event {
-            super::super::guest_gate::trace_target_activation("vsock_reset_ack");
             let _ = event.write(1);
         }
         true
@@ -289,7 +288,6 @@ impl Vsock {
             .clone()
             .ok_or("parked vsock target has no RX queue")?;
         self.muxer.activate(mem.clone(), rx, irq.clone(), true)?;
-        super::super::guest_gate::trace_target_activation("vsock_listener_ready");
         self.defer_parked_backend = false;
         Ok(true)
     }

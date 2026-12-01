@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::{GuestGate, Phase, Session, trace_target_activation};
+use super::{GuestGate, Phase, Session};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy)]
@@ -56,7 +56,7 @@ impl GuestGate {
     }
 
     fn valid_frame(&self, frame: &[u8]) -> bool {
-        match &self.target_uplinks {
+        frame.get(191).is_some_and(|flag| *flag <= 1) && match &self.target_uplinks {
             None => frame.len() == 192 && &frame[..8] == b"SGI1\x01\0\0\0",
             Some((source, target)) => {
                 frame.len() == 256
@@ -133,7 +133,6 @@ impl GuestGate {
                         phase: Phase::Applying,
                         error: 0,
                     });
-                    trace_target_activation("begin");
                     self.publish(if self.target_uplinks.is_some() { 9 } else { 6 });
                 }
             }
@@ -146,7 +145,6 @@ impl GuestGate {
                     match session.phase {
                         Phase::IdentityReady => {
                             session.phase = Phase::Activating;
-                            trace_target_activation("activate");
                             self.publish(7);
                         }
                         Phase::Activating | Phase::Released => (),

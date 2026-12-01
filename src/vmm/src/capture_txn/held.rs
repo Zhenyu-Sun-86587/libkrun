@@ -369,7 +369,6 @@ impl Vmm {
         {
             self.resume()
                 .map_err(|e| format!("identity-stage resume: {e}"))?;
-            devices::virtio::guest_gate::trace_target_activation("vcpus_resumed");
         }
         if result == "released"
             && self
