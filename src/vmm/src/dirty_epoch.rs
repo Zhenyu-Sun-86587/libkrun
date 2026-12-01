@@ -1009,7 +1009,12 @@ impl Vmm {
                 result.dirty_chunks = dirty;
                 result.coverage_verified = true;
             }
-            Err(reason) => result.taint_reason = Some(reason),
+            Err(reason) => {
+                result.taint_reason = Some(reason);
+                if result.total_chunks <= 4096 {
+                    result.dirty_chunks.extend(0..result.total_chunks);
+                }
+            }
         }
         self.abort_dirty_epoch();
         Some(result)

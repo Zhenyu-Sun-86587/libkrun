@@ -426,7 +426,7 @@ impl GuestGate {
         let target_advanced = matches!(next, Phase::IdentityReady | Phase::FailedHeld)
             || s.phase == Phase::Activating && next == Phase::Released;
         #[cfg(target_os = "linux")]
-        if matches!(s.phase, Phase::Preparing | Phase::Parking | Phase::Releasing) {
+        if matches!(s.phase, Phase::Preparing | Phase::Parking | Phase::Releasing | Phase::Aborting) {
             if let Some(event) = self.source_event.take() {
                 notify(&event);
             }
