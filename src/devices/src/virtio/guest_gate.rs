@@ -549,3 +549,47 @@ impl VirtioDevice for GuestGate {
         Some("guest gate requires a host-bound capture and restore protocol")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::legacy::DummyIrqChip;
+
+    #[test]
+    fn only_a_preauthorized_target_activates_on_the_matching_guest_ack() {
+        for preserve in [0, 1] {
+            let scope = TargetScope { anchor: [1; 16], epoch: 2, context: [3; 32] };
+            let mut gate = GuestGate {
+                target_scope: Some(scope),
+                target_bound: true,
+                interrupt: Some(InterruptTransport::new(DummyIrqChip::new().into(), "Guest gate".into()).unwrap()),
+                ..GuestGate::default()
+            };
+            let mut packet = [0; 193];
+            packet[0] = 1;
+            let frame = &mut packet[1..];
+            frame[..8].copy_from_slice(b"SGI1\x01\0\0\0");
+            frame[8..24].fill(4);
+            frame[24..32].copy_from_slice(&scope.epoch.to_le_bytes());
+            frame[32..64].copy_from_slice(&scope.context);
+            frame[64..96].fill(5);
+            packet[192] = 2;
+            assert!(gate.target_request(&packet).is_err());
+            packet[192] = preserve;
+            assert_eq!(gate.target_request(&packet), Ok("applying"));
+
+            gate.response[..4].copy_from_slice(&1u32.to_le_bytes());
+            gate.response[24..28].copy_from_slice(&7u32.to_le_bytes());
+            gate.acknowledge();
+            assert_eq!(gate.source_status().1, "applying");
+            gate.response[4..20].fill(4);
+            gate.acknowledge();
+            assert_eq!(
+                gate.source_status().1,
+                if preserve == 1 { "activating" } else { "identity_ready" },
+            );
+            assert_eq!(gate.command[8], if preserve == 1 { 7 } else { 6 });
+            assert!(gate.target_quarantined());
+        }
+    }
+}
