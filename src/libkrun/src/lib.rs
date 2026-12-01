@@ -2234,7 +2234,7 @@ fn handle_control_stream(
                     not(feature = "tee")
                 ))]
                 "PRECOPY_READ_ROUND" => {
-                    let round = vmm.lock().unwrap().precopy_read_round_export(_arg);
+                    let round = vmm::Vmm::precopy_read_round_export(vmm, _arg);
                     match round {
                         Ok(round) => {
                             let _ = std::thread::Builder::new()

@@ -25,7 +25,6 @@ use std::os::unix::io::RawFd;
 #[cfg(target_arch = "x86_64")]
 use std::env;
 use std::result;
-#[cfg(not(feature = "tee"))]
 use std::sync::Arc;
 #[cfg(not(test))]
 use std::sync::Barrier;
@@ -183,9 +182,6 @@ pub enum Error {
     SetMemoryAttributes(kvm_ioctls::Error),
     /// Cannot set the memory regions.
     SetUserMemoryRegion(kvm_ioctls::Error),
-    #[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
-    /// Failed to fetch the KVM dirty-page log for a memory slot.
-    GetDirtyLog(kvm_ioctls::Error),
     #[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
     /// Failed to clear and re-arm the KVM dirty-page log for a memory slot.
     ClearDirtyLog(io::Error),
@@ -414,8 +410,6 @@ impl Display for Error {
             ),
             SetMemoryAttributes(e) => write!(f, "Cannot set memory region attributes: {e}"),
             SetUserMemoryRegion(e) => write!(f, "Cannot set the memory regions: {e}"),
-            #[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
-            GetDirtyLog(e) => write!(f, "Failed to get KVM dirty log: {e}"),
             #[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
             ClearDirtyLog(e) => write!(f, "Failed to clear KVM dirty log: {e}"),
             ShmMmap(e) => write!(f, "Error creating memory map for SHM region: {e}"),
@@ -646,7 +640,7 @@ impl KvmContext {
 
 /// A wrapper around creating and using a VM.
 pub struct Vm {
-    fd: VmFd,
+    fd: Arc<VmFd>,
     next_mem_slot: u32,
     #[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
     memory_slots: Vec<kvm_userspace_memory_region>,
@@ -719,7 +713,7 @@ impl Vm {
             arch::x86_64::msr::supported_guest_msrs(kvm).map_err(Error::GuestMSRs)?;
 
         Ok(Vm {
-            fd: vm_fd,
+            fd: Arc::new(vm_fd),
             next_mem_slot: 0,
             #[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
             memory_slots: Vec::new(),
@@ -808,7 +802,7 @@ impl Vm {
         };
 
         Ok(Vm {
-            fd: vm_fd,
+            fd: Arc::new(vm_fd),
             next_mem_slot: 0,
             supported_cpuid,
             supported_msrs,
@@ -853,7 +847,7 @@ impl Vm {
         vm_fd.enable_cap(&cap).map_err(Error::VmApicBusClockRate)?;
 
         Ok(Vm {
-            fd: vm_fd,
+            fd: Arc::new(vm_fd),
             next_mem_slot: 0,
             supported_cpuid,
             supported_msrs,
@@ -1083,97 +1077,17 @@ impl Vm {
         Ok(())
     }
 
-    /// Fetch the KVM dirty bitmap (one bit per 4 KiB page) for one memory slot.
     #[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
-    pub fn get_dirty_log_slot(&self, slot: u32, memory_size: u64) -> Result<Vec<u64>> {
-        let size = usize::try_from(memory_size).map_err(|_| {
-            Error::ClearDirtyLog(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "slot size exceeds usize",
-            ))
-        })?;
-        self.fd
-            .get_dirty_log(slot, size)
-            .map_err(Error::GetDirtyLog)
-    }
-
-    /// Clear every set bit in `bitmap` and re-arm KVM write-protection for
-    /// those pages (manual protect mode).
-    #[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
-    pub fn clear_dirty_log_slot(
-        &self,
-        slot: u32,
-        memory_size: u64,
-        bitmap: &mut [u64],
-    ) -> Result<()> {
-        let total_pages = memory_size.div_ceil(4096);
-        if total_pages == 0 {
-            return Ok(());
-        }
-        let needed_words = usize::try_from(total_pages.div_ceil(64)).map_err(|_| {
-            Error::ClearDirtyLog(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "dirty bitmap exceeds address space",
-            ))
-        })?;
-        if bitmap.len() < needed_words {
-            return Err(Error::ClearDirtyLog(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "dirty bitmap buffer too short for slot",
-            )));
-        }
-        let rem = (total_pages % 64) as u32;
-        if rem != 0 {
-            bitmap[needed_words - 1] &= (1u64 << rem) - 1;
-        }
-        const MAX_CHUNK_PAGES: u64 = 1u64 << 24; // 64 GiB, multiple of 64
-        let mut first_page = 0u64;
-        while first_page < total_pages {
-            let num_pages = (total_pages - first_page).min(MAX_CHUNK_PAGES);
-            let word_offset = (first_page / 64) as usize;
-            let word_count = num_pages.div_ceil(64) as usize;
-            let slice = &mut bitmap[word_offset..word_offset + word_count];
-            if slice.iter().any(|&w| w != 0) {
-                let mut req = KvmClearDirtyLog {
-                    slot,
-                    num_pages: num_pages as u32,
-                    first_page,
-                    dirty_bitmap: slice.as_mut_ptr().cast::<c_void>(),
-                };
-                // SAFETY: `self.fd` is a valid KVM VM fd and `slice` covers at
-                // least `num_pages` bits for `[first_page, first_page + num_pages)`.
-                let ret = unsafe { ioctl_with_mut_ref(&self.fd, KVM_CLEAR_DIRTY_LOG(), &mut req) };
-                if ret < 0 {
-                    return Err(Error::ClearDirtyLog(io::Error::last_os_error()));
-                }
-            }
-            first_page += num_pages;
-        }
-        Ok(())
-    }
-
-    /// Clear all pages in one memory slot (used to arm write-protection when
-    /// `KVM_DIRTY_LOG_INITIALLY_SET` is enabled).
-    #[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
-    #[allow(dead_code)]
-    pub fn clear_all_dirty_log_slot(&self, slot: u32, memory_size: u64) -> Result<()> {
-        let total_pages = memory_size.div_ceil(4096);
-        let needed_words = usize::try_from(total_pages.div_ceil(64)).map_err(|_| {
-            Error::ClearDirtyLog(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "dirty bitmap exceeds address space",
-            ))
-        })?;
-        let mut all_ones = vec![!0u64; needed_words];
-        self.clear_dirty_log_slot(slot, memory_size, &mut all_ones)
+    pub(crate) fn dirty_log_fd(&self) -> Arc<VmFd> {
+        self.fd.clone()
     }
 
     /// Clear KVM dirty log bits for an explicitly 64-page-aligned window
     /// `[first_page..first_page + num_pages)` within one slot using the caller's
     /// sparse `bitmap` slice (splitting into `<= 64 GiB` ioctls if needed).
     #[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
-    pub fn clear_dirty_log_window(
-        &self,
+    pub(crate) fn clear_dirty_log_window(
+        fd: &VmFd,
         slot: u32,
         memory_size: u64,
         first_page: u64,
@@ -1197,6 +1111,10 @@ impl Vm {
                 "invalid KVM_CLEAR_DIRTY_LOG window alignment or bitmap size",
             )));
         }
+        let tail = clamped_num % 64;
+        if tail != 0 {
+            bitmap[needed_words - 1] &= (1u64 << tail) - 1;
+        }
         const MAX_CHUNK_PAGES: u64 = 1u64 << 24; // 64 GiB, multiple of 64
         let mut offset = 0u64;
         while offset < clamped_num {
@@ -1211,10 +1129,10 @@ impl Vm {
                     first_page: first_page + offset,
                     dirty_bitmap: slice.as_mut_ptr().cast::<c_void>(),
                 };
-                // SAFETY: `self.fd` is a valid KVM VM fd, `first_page + offset`
+                // SAFETY: `fd` is a valid KVM VM fd, `first_page + offset`
                 // is 64-page aligned, `chunk_pages` is 64-page aligned or
                 // reaches `total_pages`, and `slice` holds at least `chunk_pages` bits.
-                let ret = unsafe { ioctl_with_mut_ref(&self.fd, KVM_CLEAR_DIRTY_LOG(), &mut req) };
+                let ret = unsafe { ioctl_with_mut_ref(fd, KVM_CLEAR_DIRTY_LOG(), &mut req) };
                 if ret < 0 {
                     return Err(Error::ClearDirtyLog(io::Error::last_os_error()));
                 }
