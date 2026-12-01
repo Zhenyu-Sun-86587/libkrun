@@ -830,10 +830,7 @@ impl Vmm {
                 Phase::Finished
             };
             let phase = record.phase;
-            // A failed capture taken from managed Standby still owns that
-            // exact parked gate. Only return it after the RAM remap is sound.
-            let can_abort_failed_hold =
-                phase == Phase::FailedHeld && cancelled && record.from_standby;
+            let can_abort_failed_hold = phase == Phase::FailedHeld && cancelled;
             if can_abort_failed_hold {
                 self.ensure_ram_mapping_valid().map_err(|e| e.to_string())?;
             }
