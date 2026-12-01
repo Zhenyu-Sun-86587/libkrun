@@ -2625,8 +2625,9 @@ impl Vcpu {
         self.fd
             .set_cpuid2(&self.cpuid)
             .map_err(Error::VcpuSetCpuid)?;
-        crate::amd_migration_cpu::read_contract(&self.fd, &self.cpuid)
-            .map_err(Error::AmdMigrationCpu)?;
+        if crate::amd_migration_cpu::marked(&self.cpuid) {
+            crate::amd_migration_cpu::read_contract(&self.fd).map_err(Error::AmdMigrationCpu)?;
+        }
 
         if kernel_boot {
             arch::x86_64::msr::setup_msrs(&self.fd).map_err(Error::MSRSConfiguration)?;
@@ -2869,8 +2870,7 @@ impl Vcpu {
             nested_state,
         };
         if amd_contract {
-            crate::amd_migration_cpu::read_contract(&self.fd, &self.cpuid)
-                .map_err(Error::AmdMigrationCpu)?;
+            crate::amd_migration_cpu::read_contract(&self.fd).map_err(Error::AmdMigrationCpu)?;
             state.validate_amd_migration_state().map_err(Error::AmdMigrationCpu)?;
             state.msrs.retain(|msr| !amd_migration_inactive_msr(msr.index));
         }
@@ -2939,8 +2939,7 @@ impl Vcpu {
             .set_cpuid2(&state.cpuid)
             .map_err(Error::VcpuSetCpuid)?;
         if amd_contract {
-            crate::amd_migration_cpu::read_contract(&self.fd, &state.cpuid)
-                .map_err(Error::AmdMigrationCpu)?;
+            crate::amd_migration_cpu::read_contract(&self.fd).map_err(Error::AmdMigrationCpu)?;
             self.portable_cpu = true;
         }
         // Future checkpoints must describe the profile now installed in KVM,
@@ -3711,12 +3710,9 @@ impl VcpuState {
     /// instruction faults. Microcode- and kernel-dependent bits are not
     /// compared (see `cpuid::compat::missing_features`).
     pub fn check_host_support(&self, supported: &CpuId) -> std::result::Result<(), String> {
-        if let Some(source) = crate::amd_migration_cpu::fingerprint(&self.cpuid) {
+        if crate::amd_migration_cpu::marked(&self.cpuid) {
             self.validate_amd_migration_state()?;
-            let target = crate::amd_migration_cpu::target_cpuid(supported)?;
-            if crate::amd_migration_cpu::fingerprint(&target) != Some(source) {
-                return Err("target KVM has a different AMD Zen 4 migration CPUID contract".into());
-            }
+            crate::amd_migration_cpu::target_cpuid(supported)?;
             return Ok(());
         }
         let missing = compat::missing_features(&self.cpuid, supported);
@@ -3746,7 +3742,8 @@ impl VcpuState {
     fn validate_amd_migration_state(&self) -> std::result::Result<(), String> {
         let xcr0 = self.xcr0();
         let xstate = u64::from(self.xsave.region[128]) | (u64::from(self.xsave.region[129]) << 32);
-        if xcr0 & !0xe7 != 0 || xstate & !xcr0 != 0
+        if crate::amd_migration_cpu::fingerprint(&self.cpuid) != crate::amd_migration_cpu::CONTRACT
+            || xcr0 & !0xe7 != 0 || xstate & !xcr0 != 0
             || self.xsave.region[130] != 0 || self.xsave.region[131] != 0
             || self.vcpu_events.smi.smm != 0 || self.vcpu_events.smi.pending != 0
             || self.vcpu_events.smi.latched_init != 0 || self.nested_state.is_some()

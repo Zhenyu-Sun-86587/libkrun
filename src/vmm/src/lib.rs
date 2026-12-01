@@ -1694,9 +1694,7 @@ impl Vmm {
             )));
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
-        {
-            self.restored_cpuid = states.first().map(|state| state.cpuid().clone());
-        }
+        let restored_cpuid = states.first().map(|state| state.cpuid().clone());
         for (handle, state) in self.vcpus_handles.iter().zip(states) {
             handle
                 .send_event(VcpuEvent::RestoreState(Box::new(state)))
@@ -1731,6 +1729,10 @@ impl Vmm {
                     }
                 }
             }
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+        {
+            self.restored_cpuid = restored_cpuid;
         }
         Ok(())
     }

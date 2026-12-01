@@ -235,8 +235,8 @@ impl Vmm {
         {
             reply["memory_fork_profile"] = crate::kernel_cow::RAM_PROFILE.into();
         }
-        if let Some(profile) = self.restored_cpuid.as_ref().and_then(crate::amd_migration_cpu::fingerprint) {
-            reply["amd_migration_cpu"] = serde_json::json!(profile);
+        if self.restored_cpuid.as_ref().is_some_and(crate::amd_migration_cpu::marked) {
+            reply["amd_migration_cpu"] = serde_json::json!(crate::amd_migration_cpu::CONTRACT);
         }
         if self.supports_credential_relay_fork()? {
             reply["credential_relay_fork"] = true.into();
