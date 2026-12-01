@@ -1299,6 +1299,10 @@ int32_t krun_set_console_output(uint32_t ctx_id, const char *c_filepath);
  *  -ENOENT if ctx_id is invalid.
  */
 int32_t krun_set_control_socket(uint32_t ctx_id, const char *c_socket_path);
+#ifdef __linux__
+/* Duplicate a connected Unix stream. The control listener sends byte 1 once it is ready. */
+int32_t krun_set_control_ready_fd(uint32_t ctx_id, int fd);
+#endif
 
 /* Attach the managed Guest freezer mailbox (Linux x86-64) before boot. */
 int32_t krun_enable_guest_gate_v1(uint32_t ctx_id);

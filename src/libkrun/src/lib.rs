@@ -209,6 +209,8 @@ struct ContextConfig {
     tsi_port_map: Option<HashMap<u16, u16>>,
     egress_cidrs: Option<Vec<(std::net::IpAddr, u8)>>,
     control_socket_path: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    control_ready: Option<std::os::unix::net::UnixStream>,
     #[cfg(all(
         target_os = "linux",
         target_arch = "x86_64",
@@ -2727,6 +2729,28 @@ fn handle_control_stream(
 mod control_command_tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn control_ready_belongs_to_its_context_and_owns_the_descriptor() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let id = krun_create_ctx() as u32;
+        let (mut reader, writer) = UnixStream::pair().unwrap();
+        assert_eq!(krun_set_control_ready_fd(id, -1), -libc::EBADF);
+        assert_eq!(krun_set_control_ready_fd(id, writer.as_raw_fd()), KRUN_SUCCESS);
+        drop(writer);
+        let mut contexts = CTX_MAP.lock().unwrap();
+        let ready = contexts.get_mut(&id).unwrap().control_ready.as_mut().unwrap();
+        assert_ne!(unsafe { libc::fcntl(ready.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+        ready.write_all(&[1]).unwrap();
+        drop(contexts);
+        assert_eq!(krun_free_ctx(id), KRUN_SUCCESS);
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, [1]);
+    }
+
     #[cfg(feature = "blk")]
     #[test]
     fn disk_growth_command_requires_an_exact_aligned_capacity() {
@@ -5182,6 +5206,19 @@ pub unsafe extern "C" fn krun_set_control_socket(ctx_id: u32, c_socket_path: *co
     }
 }
 
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub extern "C" fn krun_set_control_ready_fd(ctx_id: u32, fd: i32) -> i32 {
+    let mut contexts = CTX_MAP.lock().unwrap();
+    let Some(ctx) = contexts.get_mut(&ctx_id) else { return -libc::ENOENT };
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if duplicate < 0 {
+        return -std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EBADF);
+    }
+    ctx.control_ready = Some(unsafe { std::os::unix::net::UnixStream::from_raw_fd(duplicate) });
+    KRUN_SUCCESS
+}
+
 /// Boot this context as a **fork clone** from a snapshot directory produced by a
 /// golden VM's `FORK` control command (containing `checkpoint.bin` +
 /// `manifest.bin`). The clone CoW-maps the golden VM's guest-RAM memfd and
@@ -7031,8 +7068,8 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
     }
 
     #[cfg(any(unix, target_os = "windows"))]
-    if let Some(control_socket_path) = ctx_cfg.control_socket_path.take()
-        && let Err(e) = start_control_socket(
+    if let Some(control_socket_path) = ctx_cfg.control_socket_path.take() {
+        if let Err(e) = start_control_socket(
             control_socket_path,
             _vmm.clone(),
             #[cfg(all(
@@ -7042,10 +7079,14 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
                 not(feature = "tee")
             ))]
             ctx_cfg.worker_pivot.take(),
-        )
-    {
-        error!("Unable to start control socket: {e}");
-        return -libc::EINVAL;
+        ) {
+            error!("Unable to start control socket: {e}");
+            return -libc::EINVAL;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(mut ready) = ctx_cfg.control_ready.take() {
+            let _ = std::io::Write::write_all(&mut ready, &[1]);
+        }
     }
 
     #[cfg(target_os = "macos")]
