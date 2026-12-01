@@ -2266,7 +2266,6 @@ fn handle_control_stream(
                 ))]
                 "CAPTURE_PREPARE"
                 | "CAPTURE_QUERY"
-                | "CAPTURE_FINISH"
                 | "CAPTURE_CANCEL"
                 | "CAPTURE_DROP_EXPORT"
                 | "CAPTURE_STOP_RESERVE"
@@ -2358,14 +2357,13 @@ fn handle_control_stream(
                     feature = "blk",
                     not(feature = "tee")
                 ))]
-                "STANDBY_WAKE_WAIT" | "GUEST_GATE_WAIT" => {
-                    let releasing = verb == "STANDBY_WAKE_WAIT";
+                "CAPTURE_FINISH" | "STANDBY_WAKE_WAIT" | "GUEST_GATE_WAIT" => {
                     let wake = {
                         let mut vmm = vmm.lock().unwrap();
-                        if releasing {
-                            vmm.standby_wake_event(_arg)
-                        } else {
-                            vmm.guest_gate_watch(_arg)
+                        match verb.as_str() {
+                            "CAPTURE_FINISH" => vmm.capture_finish_event(_arg),
+                            "STANDBY_WAKE_WAIT" => vmm.standby_wake_event(_arg),
+                            _ => vmm.guest_gate_watch(_arg),
                         }
                     };
                     match wake {
@@ -2382,10 +2380,10 @@ fn handle_control_stream(
                                 };
                                 let response = if unsafe { libc::poll(&mut event, 1, 1000) } > 0 {
                                     let mut vmm = vmm.lock().unwrap();
-                                    let phase = if releasing {
-                                        vmm.standby_control("STANDBY_WAKE", &scope)
-                                    } else {
-                                        vmm.guest_gate_control("GUEST_GATE_QUERY", &scope).map_err(str::to_owned)
+                                    let phase = match verb.as_str() {
+                                        "CAPTURE_FINISH" => vmm.held_capture_control(&verb, &scope),
+                                        "STANDBY_WAKE_WAIT" => vmm.standby_control("STANDBY_WAKE", &scope),
+                                        _ => vmm.guest_gate_control("GUEST_GATE_QUERY", &scope).map_err(str::to_owned),
                                     };
                                     phase.unwrap_or_else(|error| format!("ERR {error}\n"))
                                 } else {

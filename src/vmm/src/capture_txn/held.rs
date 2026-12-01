@@ -814,7 +814,7 @@ impl Vmm {
                 return Err("EBUSY the captured block generations are already committed".into());
             }
             if (fields == ["RETURN_STANDBY"] && !record.from_standby)
-                || (fields == ["CONTINUE"] && record.from_standby)
+                || (fields == ["CONTINUE"] && record.from_standby && record.gate_token != token)
             {
                 return Err(
                     "EINVAL source disposition conflicts with the original stable state".into(),
@@ -822,7 +822,7 @@ impl Vmm {
             }
             let decision = if fields == ["KEEP_HELD"] {
                 Phase::Held
-            } else if record.from_standby {
+            } else if fields == ["RETURN_STANDBY"] || cancelled && record.from_standby {
                 Phase::ReturnedStandby
             } else if cancelled {
                 Phase::Cancelled
@@ -861,6 +861,10 @@ impl Vmm {
                     record.phase = decision;
                 } else {
                     record.phase = Phase::Unknown;
+                    if let Err(e) = self.resume() {
+                        self.capture_control.capture.as_mut().unwrap().error = Some(e.to_string());
+                        return Err(format!("EIO resume: {e}"));
+                    }
                     if managed {
                         let arguments = format!("{} {:032x}", gate_token.session, gate_token.nonce);
                         self.guest_gate
@@ -871,10 +875,7 @@ impl Vmm {
                             .control("GUEST_GATE_RELEASE", &arguments)
                             .map_err(str::to_owned)?;
                     }
-                    if let Err(e) = self.resume() {
-                        self.capture_control.capture.as_mut().unwrap().error = Some(e.to_string());
-                        return Err(format!("EIO resume: {e}"));
-                    }
+                    self.capture_control.standby = None;
                     self.capture_control.capture.as_mut().unwrap().phase =
                         if managed { Phase::Thawing } else { decision };
                 }
@@ -898,6 +899,24 @@ impl Vmm {
             };
         }
         Ok(self.capture_control.capture.as_ref().unwrap().receipt())
+    }
+
+    pub fn capture_finish_event(
+        &mut self,
+        arguments: &str,
+    ) -> Result<(String, Option<Arc<std::os::fd::OwnedFd>>), String> {
+        let response = self.held_capture_control("CAPTURE_FINISH", arguments)?;
+        let capture = self.capture_control.capture.as_ref().unwrap();
+        if capture.phase != Phase::Thawing {
+            return Ok((response, None));
+        }
+        let token = capture.gate_token;
+        let event = self.guest_gate.as_ref().unwrap().lock().unwrap()
+            .watch_source_release(token.session, token.nonce)?;
+        match event {
+            Some(event) => Ok((response, Some(event))),
+            None => self.held_capture_control("CAPTURE_FINISH", arguments).map(|reply| (reply, None)),
+        }
     }
 
     pub fn held_capture_export(&self, arguments: &str) -> Result<Arc<HeldExport>, String> {
