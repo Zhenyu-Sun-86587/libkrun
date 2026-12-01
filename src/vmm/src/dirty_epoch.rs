@@ -20,6 +20,7 @@
 //! 3. Final frozen harvest runs AFTER vCPUs are paused and ALL devices are
 //!    quiesced/drained, and BEFORE any `MAP_FIXED` RAM adoption/rebase.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -71,6 +72,16 @@ pub struct HarvestCounts {
     pub repeated_dirty_pages: u64,
     pub harvest_us: u64,
 }
+
+#[derive(Default)]
+struct RoundSpans {
+    arm_ioctl: Duration,
+    extent_scan: Duration,
+    ram_copy: Duration,
+    arming_slots: HashSet<u32>,
+}
+
+type SparseExtents = HashMap<u32, (u64, u64, u64)>;
 
 /// Final delta captured once vCPUs are paused and all devices are quiesced.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -221,6 +232,8 @@ fn read_flat_chunk_nonzero(
     regions: &[DirtyRegionLayout],
     flat_offset: u64,
     out: &mut [u8],
+    extents: &mut SparseExtents,
+    spans: &mut RoundSpans,
 ) -> Result<bool, String> {
     let mut remaining = out.len();
     let mut dst_pos = 0usize;
@@ -256,21 +269,26 @@ fn read_flat_chunk_nonzero(
                 let mut pos = base;
                 let mut ok = true;
                 while pos < end {
-                    let next_data = unsafe { libc::lseek(fd, pos as libc::off_t, libc::SEEK_DATA) };
-                    if next_data < 0 {
-                        let err = io::Error::last_os_error();
-                        if err.raw_os_error() == Some(libc::ENXIO) {
-                            // Rest of [pos..end) is an unallocated zero hole.
-                            if any_present_data {
-                                let hole_start = dst_pos + (pos - base) as usize;
-                                out[hole_start..dst_pos + take].fill(0);
-                            }
-                            break;
+                    let (data, hole) = match extents.get(&region.slot) {
+                        Some(&(from, data, hole)) if pos >= from && pos < hole => (data, hole),
+                        _ => {
+                            let started = Instant::now();
+                            let data = unsafe { libc::lseek(fd, pos as libc::off_t, libc::SEEK_DATA) };
+                            let extent = if data >= 0 {
+                                let hole = unsafe { libc::lseek(fd, data, libc::SEEK_HOLE) };
+                                (data as u64, if hole < 0 { end } else { (hole as u64).max(data as u64 + 1) })
+                            } else if io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
+                                (u64::MAX, u64::MAX)
+                            } else {
+                                ok = false;
+                                break;
+                            };
+                            spans.extent_scan += started.elapsed();
+                            extents.insert(region.slot, (pos, extent.0, extent.1));
+                            extent
                         }
-                        ok = false;
-                        break;
-                    }
-                    let next_data = next_data as u64;
+                    };
+                    let next_data = data.max(pos);
                     if next_data >= end {
                         if any_present_data {
                             let hole_start = dst_pos + (pos - base) as usize;
@@ -288,18 +306,14 @@ fn read_flat_chunk_nonzero(
                         let hole_end = dst_pos + (next_data - base) as usize;
                         out[hole_start..hole_end].fill(0);
                     }
-                    let next_hole =
-                        unsafe { libc::lseek(fd, next_data as libc::off_t, libc::SEEK_HOLE) };
-                    let data_end = if next_hole < 0 {
-                        end
-                    } else {
-                        (next_hole as u64).min(end).max(next_data + 1)
-                    };
+                    let data_end = hole.min(end).max(next_data + 1);
                     let seg_len = (data_end - next_data) as usize;
                     let seg_dst = dst_pos + (next_data - base) as usize;
                     let seg_gpa = region.gpa + within + (next_data - base);
+                    let started = Instant::now();
                     mem.read_slice(&mut out[seg_dst..seg_dst + seg_len], GuestAddress(seg_gpa))
                         .map_err(|e| format!("read guest RAM at {seg_gpa:#x}: {e:?}"))?;
+                    spans.ram_copy += started.elapsed();
                     pos = data_end;
                 }
                 if ok {
@@ -313,11 +327,13 @@ fn read_flat_chunk_nonzero(
                 out[..dst_pos].fill(0);
             }
             any_present_data = true;
+            let started = Instant::now();
             mem.read_slice(
                 &mut out[dst_pos..dst_pos + take],
                 GuestAddress(region.gpa + within),
             )
             .map_err(|e| format!("read guest RAM at {:#x}: {e:?}", region.gpa + within))?;
+            spans.ram_copy += started.elapsed();
         }
 
         dst_pos += take;
@@ -472,6 +488,7 @@ impl Vmm {
     fn harvest_dirty_bitmaps(
         &mut self,
         rearm: bool,
+        spans: &mut RoundSpans,
     ) -> Result<HarvestCounts, String> {
         let started = Instant::now();
         let regions = self
@@ -511,9 +528,12 @@ impl Vmm {
                 if rearm && raw.iter().any(|&word| word != 0) {
                     // Re-arm already-armed dirty pages before reading RAM.
                     let mut clear_bm = raw.clone();
+                    let started = Instant::now();
                     self.vm
                         .clear_dirty_log_slot(layout.slot, layout.length, &mut clear_bm)
                         .map_err(|e| format!("KVM_CLEAR_DIRTY_LOG slot {}: {e}", layout.slot))?;
+                    spans.arm_ioctl += started.elapsed();
+                    spans.arming_slots.insert(layout.slot);
                 }
                 raw
             };
@@ -654,7 +674,7 @@ impl Vmm {
     /// Lazily arm KVM write-protection for a batch of chunks in AT MOST ONE
     /// `KVM_CLEAR_DIRTY_LOG` ioctl per touched memslot, avoiding per-chunk
     /// global KVM TLB flushes while keeping huge-page splits bounded per round.
-    fn arm_chunk_batch(&mut self, chunk_indices: &[usize]) -> Result<(), String> {
+    fn arm_chunk_batch(&mut self, chunk_indices: &[usize], spans: &mut RoundSpans) -> Result<(), String> {
         let (total_ram_bytes, regions) = {
             let s = self
                 .dirty_epoch
@@ -720,6 +740,7 @@ impl Vmm {
             let end_word = (aligned_end.div_ceil(64)) as usize;
             let slice = &mut full_bm[first_word..end_word];
             if slice.iter().any(|&w| w != 0) {
+                let started = Instant::now();
                 self.vm
                     .clear_dirty_log_window(
                         region.slot,
@@ -734,6 +755,8 @@ impl Vmm {
                             region.slot
                         )
                     })?;
+                spans.arm_ioctl += started.elapsed();
+                spans.arming_slots.insert(region.slot);
             }
             let armed = &mut self.dirty_epoch.as_mut().unwrap().armed_pages[ridx];
             for (dst, &src) in armed[first_word..end_word].iter_mut().zip(slice.iter()) {
@@ -767,251 +790,133 @@ impl Vmm {
         if self.run_state != VmmRunState::Running {
             return Err("EBUSY VM is not running".into());
         }
-        let (regions, total_ram_bytes, total_chunks) = {
-            let s = self
-                .dirty_epoch
-                .as_ref()
-                .filter(|s| s.session == session_id && s.nonce == nonce)
-                .ok_or("ESTALE unknown precopy session")?;
-            if expected_round == 0 || expected_round != s.epoch + 1 {
-                return Err(format!(
-                    "ESTALE expected precopy round {}, got {}",
-                    s.epoch + 1,
-                    expected_round
-                ));
-            }
-            if let Some(reason) = self.check_session_taint(s) {
-                let descs = s.region_descs();
-                let total_ram = s.total_ram_bytes;
-                let total_c = s.total_chunks;
-                self.abort_dirty_epoch();
-                let header = format!(
-                    "OK {}\n",
-                    serde_json::json!({
-                        "protocol": "PrecopyControl/1",
-                        "session": session_id,
-                        "hold_token": format!("{nonce:032x}"),
-                        "round": expected_round,
-                        "manual_protect": true,
-                        "tainted": true,
-                        "taint_reason": reason,
-                        "regions": descs,
-                        "total_ram_bytes": total_ram,
-                        "chunk_size": CHUNK_SIZE,
-                        "total_chunks": total_c,
-                        "kvm_dirty_pages": 0,
-                        "userspace_dirty_pages": 0,
-                        "combined_dirty_pages": 0,
-                        "repeated_dirty_pages": 0,
-                        "dirty_chunks_this_round": 0,
-                        "data_chunks": Vec::<usize>::new(),
-                        "zero_chunks": Vec::<usize>::new(),
-                        "remaining_pending_chunks": total_c,
-                        "payload_bytes": 0,
-                        "harvest_us": 0,
-                        "read_us": 0,
-                    })
-                )
-                .into_bytes();
-                return Ok(PrecopyRoundExport {
-                    header,
-                    payload: Vec::new(),
-                });
-            }
-            (s.regions.clone(), s.total_ram_bytes, s.total_chunks)
-        };
-
-        // Always harvest + re-arm strictly BEFORE reading guest RAM bytes.
-        let counts = self.harvest_dirty_bitmaps(true)?;
-
-        // Check taint again after harvest in case a balloon/DAX/remap mutation
-        // raced with the harvest.
-        if let Some(reason) = self
-            .dirty_epoch
-            .as_ref()
-            .and_then(|s| self.check_session_taint(s))
-        {
-            let descs = self.dirty_epoch.as_ref().unwrap().region_descs();
-            self.abort_dirty_epoch();
-            let header = format!(
-                "OK {}\n",
-                serde_json::json!({
-                    "protocol": "PrecopyControl/1",
-                    "session": session_id,
-                    "hold_token": format!("{nonce:032x}"),
-                    "round": expected_round,
-                    "manual_protect": true,
-                    "tainted": true,
-                    "taint_reason": reason,
-                    "regions": descs,
-                    "total_ram_bytes": total_ram_bytes,
-                    "chunk_size": CHUNK_SIZE,
-                    "total_chunks": total_chunks,
-                    "kvm_dirty_pages": counts.kvm_dirty_pages,
-                    "userspace_dirty_pages": counts.userspace_dirty_pages,
-                    "combined_dirty_pages": counts.combined_dirty_pages,
-                    "repeated_dirty_pages": counts.repeated_dirty_pages,
-                    "dirty_chunks_this_round": 0,
-                    "data_chunks": Vec::<usize>::new(),
-                    "zero_chunks": Vec::<usize>::new(),
-                    "remaining_pending_chunks": total_chunks,
-                    "payload_bytes": 0,
-                    "harvest_us": counts.harvest_us,
-                    "read_us": 0,
-                })
-            )
-            .into_bytes();
-            return Ok(PrecopyRoundExport {
-                header,
-                payload: Vec::new(),
-            });
+        let session = self.dirty_epoch.as_ref()
+            .filter(|s| s.session == session_id && s.nonce == nonce)
+            .ok_or("ESTALE unknown precopy session")?;
+        if expected_round == 0 || expected_round != session.epoch + 1 {
+            return Err(format!("ESTALE expected precopy round {}, got {expected_round}", session.epoch + 1));
         }
-
-        let read_started = Instant::now();
-        let dirty_chunks_this_round = self
-            .dirty_epoch
-            .as_ref()
-            .unwrap()
-            .pending_chunks
-            .iter()
-            .filter(|&&p| p)
-            .count();
-
+        let (regions, total_ram_bytes, total_chunks) =
+            (session.regions.clone(), session.total_ram_bytes, session.total_chunks);
+        let mut spans = RoundSpans::default();
+        let mut counts = HarvestCounts::default();
+        let mut taint = self.check_session_taint(session);
+        if taint.is_none() {
+            counts = self.harvest_dirty_bitmaps(true, &mut spans)?;
+            taint = self.check_session_taint(self.dirty_epoch.as_ref().unwrap());
+        }
         let mut data_chunks = Vec::new();
         let mut zero_chunks = Vec::new();
         let mut payload = Vec::new();
-        let mut scratch = vec![0u8; CHUNK_SIZE];
-        let byte_limit = max_bytes.unwrap_or(usize::MAX);
+        let mut dirty_chunks_this_round = 0;
+        let mut read_us = 0;
+        if taint.is_none() {
+            let read_started = Instant::now();
+            dirty_chunks_this_round = self
+                .dirty_epoch
+                .as_ref()
+                .unwrap()
+                .pending_chunks
+                .iter()
+                .filter(|&&p| p)
+                .count();
 
-        let baseline_cursor = self.dirty_epoch.as_ref().unwrap().baseline_cursor;
-        let pending_indices: Vec<usize> = {
-            let pending = &self.dirty_epoch.as_ref().unwrap().pending_chunks;
-            let mut order = Vec::with_capacity(dirty_chunks_this_round);
-            // Visit unvisited baseline chunks [baseline_cursor..total_chunks) first
-            // so repeatedly dirtied low-memory chunks never starve initial sweep.
-            for i in baseline_cursor..total_chunks {
-                if pending[i] {
-                    order.push(i);
-                }
-            }
-            for i in 0..baseline_cursor.min(total_chunks) {
-                if pending[i] {
-                    order.push(i);
-                }
-            }
-            order
-        };
+            let mut scratch = vec![0u8; CHUNK_SIZE];
+            let byte_limit = max_bytes.unwrap_or(usize::MAX);
 
-        let mut cursor_pos = 0usize;
-        while cursor_pos < pending_indices.len() {
-            let remaining_bytes = byte_limit.saturating_sub(payload.len());
-            if !data_chunks.is_empty() && remaining_bytes < CHUNK_SIZE {
-                break;
-            }
-            let max_data_fit = (remaining_bytes / CHUNK_SIZE).max(1);
-            // Batch up to min(max_data_fit, 256) chunks into a single per-slot
-            // KVM_CLEAR_DIRTY_LOG ioctl strictly BEFORE reading their bytes.
-            let batch_len = max_data_fit
-                .min(256)
-                .min(pending_indices.len() - cursor_pos);
-            let batch = &pending_indices[cursor_pos..cursor_pos + batch_len];
-            cursor_pos += batch_len;
-
-            self.arm_chunk_batch(batch)
-                .map_err(|e| format!("EIO {e}"))?;
-
-            let mut hit_limit = false;
-            for &chunk_idx in batch {
-                let flat_offset = (chunk_idx as u64) * (CHUNK_SIZE as u64);
-                let chunk_len = ((total_ram_bytes - flat_offset) as usize).min(CHUNK_SIZE);
-                if !data_chunks.is_empty() && payload.len().saturating_add(chunk_len) > byte_limit {
-                    hit_limit = true;
-                    break;
-                }
-                if data_chunks.is_empty() && chunk_len > byte_limit {
-                    hit_limit = true;
-                    break;
-                }
-
-                let nonzero = read_flat_chunk_nonzero(
-                    &self.guest_memory,
-                    &regions,
-                    flat_offset,
-                    &mut scratch[..chunk_len],
-                )
-                .map_err(|e| format!("EIO {e}"))?;
-
-                if !nonzero {
-                    zero_chunks.push(chunk_idx);
-                    let session = self.dirty_epoch.as_mut().unwrap();
-                    session.pending_chunks[chunk_idx] = false;
-                    if chunk_idx >= session.baseline_cursor {
-                        session.baseline_cursor = chunk_idx + 1;
-                    }
-                } else {
-                    data_chunks.push(chunk_idx);
-                    payload.extend_from_slice(&scratch[..chunk_len]);
-                    let session = self.dirty_epoch.as_mut().unwrap();
-                    session.pending_chunks[chunk_idx] = false;
-                    if chunk_idx >= session.baseline_cursor {
-                        session.baseline_cursor = chunk_idx + 1;
+            let baseline_cursor = self.dirty_epoch.as_ref().unwrap().baseline_cursor;
+            let pending_indices: Vec<usize> = {
+                let pending = &self.dirty_epoch.as_ref().unwrap().pending_chunks;
+                let mut order = Vec::with_capacity(dirty_chunks_this_round);
+                // Visit unvisited baseline chunks [baseline_cursor..total_chunks) first
+                // so repeatedly dirtied low-memory chunks never starve initial sweep.
+                for i in baseline_cursor..total_chunks {
+                    if pending[i] {
+                        order.push(i);
                     }
                 }
+                for i in 0..baseline_cursor.min(total_chunks) {
+                    if pending[i] {
+                        order.push(i);
+                    }
+                }
+                order
+            };
+
+            let mut cursor_pos = 0usize;
+            let mut extents = SparseExtents::new();
+            while cursor_pos < pending_indices.len() {
+                let remaining_bytes = byte_limit.saturating_sub(payload.len());
+                if !data_chunks.is_empty() && remaining_bytes < CHUNK_SIZE {
+                    break;
+                }
+                let max_data_fit = (remaining_bytes / CHUNK_SIZE).max(1);
+                // Batch up to min(max_data_fit, 256) chunks into a single per-slot
+                // KVM_CLEAR_DIRTY_LOG ioctl strictly BEFORE reading their bytes.
+                let batch_len = max_data_fit
+                    .min(256)
+                    .min(pending_indices.len() - cursor_pos);
+                let batch = &pending_indices[cursor_pos..cursor_pos + batch_len];
+                cursor_pos += batch_len;
+
+                self.arm_chunk_batch(batch, &mut spans)
+                    .map_err(|e| format!("EIO {e}"))?;
+                // A seek may describe RAM outside this batch. Reuse its answer
+                // only after the selected chunks are armed and before the next arm.
+                extents.clear();
+                let mut hit_limit = false;
+                for &chunk_idx in batch {
+                    let flat_offset = (chunk_idx as u64) * (CHUNK_SIZE as u64);
+                    let chunk_len = ((total_ram_bytes - flat_offset) as usize).min(CHUNK_SIZE);
+                    if !data_chunks.is_empty() && payload.len().saturating_add(chunk_len) > byte_limit {
+                        hit_limit = true;
+                        break;
+                    }
+                    if data_chunks.is_empty() && chunk_len > byte_limit {
+                        hit_limit = true;
+                        break;
+                    }
+
+                    let nonzero = read_flat_chunk_nonzero(
+                        &self.guest_memory,
+                        &regions,
+                        flat_offset,
+                        &mut scratch[..chunk_len], &mut extents, &mut spans,
+                    )
+                    .map_err(|e| format!("EIO {e}"))?;
+
+                    if nonzero {
+                        data_chunks.push(chunk_idx);
+                        let started = Instant::now();
+                        payload.extend_from_slice(&scratch[..chunk_len]);
+                        spans.ram_copy += started.elapsed();
+                    } else {
+                        zero_chunks.push(chunk_idx);
+                    }
+                    let session = self.dirty_epoch.as_mut().unwrap();
+                    session.pending_chunks[chunk_idx] = false;
+                    session.baseline_cursor = session.baseline_cursor.max(chunk_idx + 1);
+                }
+                if hit_limit {
+                    break;
+                }
             }
-            if hit_limit {
-                break;
-            }
+
+            read_us = read_started.elapsed().as_micros() as u64;
+            taint = self.check_session_taint(self.dirty_epoch.as_ref().unwrap());
         }
-
-        let read_us = read_started.elapsed().as_micros() as u64;
-
-        // Re-check taint after reading live RAM.
-        if let Some(reason) = self
-            .dirty_epoch
-            .as_ref()
-            .and_then(|s| self.check_session_taint(s))
-        {
-            let descs = self.dirty_epoch.as_ref().unwrap().region_descs();
-            self.abort_dirty_epoch();
-            let header = format!(
-                "OK {}\n",
-                serde_json::json!({
-                    "protocol": "PrecopyControl/1",
-                    "session": session_id,
-                    "hold_token": format!("{nonce:032x}"),
-                    "round": expected_round,
-                    "manual_protect": true,
-                    "tainted": true,
-                    "taint_reason": reason,
-                    "regions": descs,
-                    "total_ram_bytes": total_ram_bytes,
-                    "chunk_size": CHUNK_SIZE,
-                    "total_chunks": total_chunks,
-                    "kvm_dirty_pages": counts.kvm_dirty_pages,
-                    "userspace_dirty_pages": counts.userspace_dirty_pages,
-                    "combined_dirty_pages": counts.combined_dirty_pages,
-                    "repeated_dirty_pages": counts.repeated_dirty_pages,
-                    "dirty_chunks_this_round": dirty_chunks_this_round,
-                    "data_chunks": Vec::<usize>::new(),
-                    "zero_chunks": Vec::<usize>::new(),
-                    "remaining_pending_chunks": total_chunks,
-                    "payload_bytes": 0,
-                    "harvest_us": counts.harvest_us,
-                    "read_us": read_us,
-                })
-            )
-            .into_bytes();
-            return Ok(PrecopyRoundExport {
-                header,
-                payload: Vec::new(),
-            });
-        }
-
         let session = self.dirty_epoch.as_mut().unwrap();
-        session.epoch = expected_round;
-        let remaining_pending_chunks = session.pending_chunks.iter().filter(|&&p| p).count();
         let descs = session.region_descs();
-
+        let remaining_pending_chunks = if taint.is_some() {
+            payload.clear();
+            data_chunks.clear();
+            zero_chunks.clear();
+            self.abort_dirty_epoch();
+            total_chunks
+        } else {
+            session.epoch = expected_round;
+            session.pending_chunks.iter().filter(|&&p| p).count()
+        };
         let header = format!(
             "OK {}\n",
             serde_json::json!({
@@ -1020,8 +925,8 @@ impl Vmm {
                 "hold_token": format!("{nonce:032x}"),
                 "round": expected_round,
                 "manual_protect": true,
-                "tainted": false,
-                "taint_reason": serde_json::Value::Null,
+                "tainted": taint.is_some(),
+                "taint_reason": taint,
                 "regions": descs,
                 "total_ram_bytes": total_ram_bytes,
                 "chunk_size": CHUNK_SIZE,
@@ -1037,6 +942,10 @@ impl Vmm {
                 "payload_bytes": payload.len(),
                 "harvest_us": counts.harvest_us,
                 "read_us": read_us,
+                "arm_ioctl_us": spans.arm_ioctl.as_micros() as u64,
+                "extent_scan_us": spans.extent_scan.as_micros() as u64,
+                "ram_copy_us": spans.ram_copy.as_micros() as u64,
+                "arming_slots": spans.arming_slots.len(),
             })
         )
         .into_bytes();
@@ -1077,7 +986,7 @@ impl Vmm {
             if let Some(reason) = self.check_session_taint(self.dirty_epoch.as_ref().unwrap()) {
                 return Err(reason);
             }
-            let counts = self.harvest_dirty_bitmaps(false)?;
+            let counts = self.harvest_dirty_bitmaps(false, &mut RoundSpans::default())?;
             result.kvm_dirty_pages = counts.kvm_dirty_pages;
             result.userspace_dirty_pages = counts.userspace_dirty_pages;
             result.combined_dirty_pages = counts.combined_dirty_pages;
@@ -1342,7 +1251,8 @@ mod tests {
         for &chunk_idx in &delta.dirty_chunks {
             let start = chunk_idx * CHUNK_SIZE;
             let end = (start + CHUNK_SIZE).min(shadow.len());
-            read_flat_chunk_nonzero(&vmm.guest_memory, &regions, start as u64, &mut shadow[start..end])
+            read_flat_chunk_nonzero(&vmm.guest_memory, &regions, start as u64, &mut shadow[start..end],
+                &mut SparseExtents::new(), &mut RoundSpans::default())
                 .unwrap();
         }
     }
@@ -1777,11 +1687,11 @@ mod tests {
         // Lazily arm the 16 MiB active working set in one batched ioctl (chunks 16..32).
         let t_arm = Instant::now();
         let active_chunks: Vec<usize> = (16..32).collect();
-        vmm.arm_chunk_batch(&active_chunks).unwrap();
+        vmm.arm_chunk_batch(&active_chunks, &mut RoundSpans::default()).unwrap();
         let arm_16m_us = t_arm.elapsed().as_micros() as u64;
 
         // Idle harvest (0 dirty pages) on 512 MiB slot.
-        let idle_counts = vmm.harvest_dirty_bitmaps(true).unwrap();
+        let idle_counts = vmm.harvest_dirty_bitmaps(true, &mut RoundSpans::default()).unwrap();
         assert_eq!(idle_counts.kvm_dirty_pages, 0);
 
         // First-write fault overhead vs second-write within same epoch (dirty logging ON, manual protect), 5 rounds.
@@ -1795,7 +1705,7 @@ mod tests {
             let tw2 = Instant::now();
             run_vcpu_touch(&mut vcpu, 0x100_0000, TOUCH_PAGES, 0x30 + i);
             manual_rewrite_same_epoch_us.push(tw2.elapsed().as_micros() as u64);
-            let counts = vmm.harvest_dirty_bitmaps(true).unwrap();
+            let counts = vmm.harvest_dirty_bitmaps(true, &mut RoundSpans::default()).unwrap();
             assert_eq!(counts.kvm_dirty_pages, TOUCH_PAGES as u64);
             manual_harvest_us.push(counts.harvest_us);
         }

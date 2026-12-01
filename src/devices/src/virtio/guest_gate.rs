@@ -163,24 +163,37 @@ impl GuestGate {
     }
 
     #[cfg(target_os = "linux")]
+    fn source_watch(&mut self) -> Result<Option<Arc<OwnedFd>>, String> {
+        if self.source_event.is_none() {
+            let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+            if fd < 0 {
+                return Err(format!("EIO source event: {}", std::io::Error::last_os_error()));
+            }
+            self.source_event = Some(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
+        }
+        Ok(self.source_event.clone())
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn watch_source_release(&mut self, number: u32, nonce: u128) -> Result<Option<Arc<OwnedFd>>, String> {
-        let session = self.session.as_ref()
-            .filter(|s| s.number == number && s.nonce == nonce)
+        let session = self.session.as_ref().filter(|s| s.number == number && s.nonce == nonce)
             .ok_or("ESTALE unknown Guest release session")?;
         match session.phase {
             Phase::Released => Ok(None),
-            Phase::Releasing => {
-                if self.source_event.is_none() {
-                    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-                    if fd < 0 {
-                        return Err(format!("EIO source event: {}", std::io::Error::last_os_error()));
-                    }
-                    self.source_event = Some(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
-                }
-                Ok(self.source_event.clone())
-            }
+            Phase::Releasing => self.source_watch(),
             _ => Err(format!("EIO Guest release is in phase {}", session.phase.wire())),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn watch_source_gate(&mut self, args: &str) -> Result<(String, Option<Arc<OwnedFd>>), String> {
+        let reply = self.control("GUEST_GATE_QUERY", args)?;
+        let event = if self.session.as_ref().is_some_and(|s| matches!(s.phase, Phase::Preparing | Phase::Parking)) {
+            self.source_watch()?
+        } else {
+            None
+        };
+        Ok((reply, event))
     }
 
     pub fn source_status(&self) -> (u32, &'static str, bool) {
@@ -413,7 +426,7 @@ impl GuestGate {
         let target_advanced = matches!(next, Phase::IdentityReady | Phase::FailedHeld)
             || s.phase == Phase::Activating && next == Phase::Released;
         #[cfg(target_os = "linux")]
-        if s.phase == Phase::Releasing && next.terminal() {
+        if matches!(s.phase, Phase::Preparing | Phase::Parking | Phase::Releasing) {
             if let Some(event) = self.source_event.take() {
                 notify(&event);
             }

@@ -2829,6 +2829,19 @@ impl Vmm {
             .control(verb, args)
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk", not(feature = "tee")))]
+    pub fn guest_gate_watch(
+        &self,
+        args: &str,
+    ) -> std::result::Result<(String, Option<std::sync::Arc<std::os::fd::OwnedFd>>), String> {
+        self.guest_gate
+            .as_ref()
+            .ok_or("ENOTSUP guest gate is not attached")?
+            .lock()
+            .unwrap()
+            .watch_source_gate(args)
+    }
+
     /// Return the current runtime state.
     pub fn run_state(&self) -> &'static str {
         match self.run_state {

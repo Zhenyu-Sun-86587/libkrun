@@ -2143,7 +2143,7 @@ fn handle_control_stream(
                 feature = "blk",
                 not(feature = "tee")
             ))]
-            if (verb.starts_with("CAPTURE_KERNEL_") || matches!(verb.as_str(), "STANDBY_FORK_ENTER" | "STANDBY_WAKE_WAIT"))
+            if (verb.starts_with("CAPTURE_KERNEL_") || matches!(verb.as_str(), "STANDBY_FORK_ENTER" | "STANDBY_WAKE_WAIT" | "GUEST_GATE_WAIT"))
                 && !vmm::retained_fds::worker_recovery_peer(&stream)
             {
                 let _ = stream.write_all(b"ERR EPERM capture requires the Worker control peer\n");
@@ -2181,6 +2181,7 @@ fn handle_control_stream(
                         | "STANDBY_WAKE"
                         | "STANDBY_WAKE_WAIT"
                         | "GUEST_GATE_QUERY"
+                        | "GUEST_GATE_WAIT"
                         | "PRECOPY_ABORT"
                 )
             {
@@ -2355,8 +2356,16 @@ fn handle_control_stream(
                     feature = "blk",
                     not(feature = "tee")
                 ))]
-                "STANDBY_WAKE_WAIT" => {
-                    let wake = vmm.lock().unwrap().standby_wake_event(_arg);
+                "STANDBY_WAKE_WAIT" | "GUEST_GATE_WAIT" => {
+                    let releasing = verb == "STANDBY_WAKE_WAIT";
+                    let wake = {
+                        let mut vmm = vmm.lock().unwrap();
+                        if releasing {
+                            vmm.standby_wake_event(_arg)
+                        } else {
+                            vmm.guest_gate_watch(_arg)
+                        }
+                    };
                     match wake {
                         Ok((answer, None)) => answer,
                         Ok((waiting, Some(event))) => {
@@ -2370,8 +2379,13 @@ fn handle_control_stream(
                                     revents: 0,
                                 };
                                 let response = if unsafe { libc::poll(&mut event, 1, 1000) } > 0 {
-                                    vmm.lock().unwrap().standby_control("STANDBY_WAKE", &scope)
-                                        .unwrap_or_else(|error| format!("ERR {error}\n"))
+                                    let mut vmm = vmm.lock().unwrap();
+                                    let phase = if releasing {
+                                        vmm.standby_control("STANDBY_WAKE", &scope)
+                                    } else {
+                                        vmm.guest_gate_control("GUEST_GATE_QUERY", &scope).map_err(str::to_owned)
+                                    };
+                                    phase.unwrap_or_else(|error| format!("ERR {error}\n"))
                                 } else {
                                     waiting
                                 };
