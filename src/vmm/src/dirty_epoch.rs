@@ -1129,7 +1129,7 @@ mod tests {
     use kvm_bindings::kvm_regs;
     use kvm_ioctls::VcpuExit;
     use std::os::unix::fs::FileExt;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::sync::atomic::AtomicI32;
     use utils::eventfd::{EFD_NONBLOCK, EventFd};
     use vm_memory::GuestMemoryMmap;
@@ -1699,11 +1699,12 @@ mod tests {
         // Lazily arm the 16 MiB active working set in one batched ioctl (chunks 16..32).
         let t_arm = Instant::now();
         let active_chunks: Vec<usize> = (16..32).collect();
-        vmm.arm_chunk_batch(&active_chunks, &mut RoundSpans::default()).unwrap();
+        vmm.dirty_epoch.as_mut().unwrap().arm_chunk_batch(vmm.vm.fd(), &active_chunks, &mut RoundSpans::default()).unwrap();
         let arm_16m_us = t_arm.elapsed().as_micros() as u64;
 
         // Idle harvest (0 dirty pages) on 512 MiB slot.
-        let idle_counts = vmm.harvest_dirty_bitmaps(true, &mut RoundSpans::default()).unwrap();
+        let idle_counts = vmm.dirty_epoch.as_mut().unwrap()
+            .harvest_dirty_bitmaps(vmm.vm.fd(), &vmm.guest_memory, true, &mut RoundSpans::default()).unwrap();
         assert_eq!(idle_counts.kvm_dirty_pages, 0);
 
         // First-write fault overhead vs second-write within same epoch (dirty logging ON, manual protect), 5 rounds.
@@ -1717,7 +1718,8 @@ mod tests {
             let tw2 = Instant::now();
             run_vcpu_touch(&mut vcpu, 0x100_0000, TOUCH_PAGES, 0x30 + i);
             manual_rewrite_same_epoch_us.push(tw2.elapsed().as_micros() as u64);
-            let counts = vmm.harvest_dirty_bitmaps(true, &mut RoundSpans::default()).unwrap();
+            let counts = vmm.dirty_epoch.as_mut().unwrap()
+                .harvest_dirty_bitmaps(vmm.vm.fd(), &vmm.guest_memory, true, &mut RoundSpans::default()).unwrap();
             assert_eq!(counts.kvm_dirty_pages, TOUCH_PAGES as u64);
             manual_harvest_us.push(counts.harvest_us);
         }
