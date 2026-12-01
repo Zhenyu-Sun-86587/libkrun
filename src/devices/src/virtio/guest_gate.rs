@@ -82,7 +82,7 @@ pub struct GuestGate {
     helper_digest: Option<[u8; 32]>,
     target_scope: Option<TargetScope>,
     target_bound: bool,
-    target_event: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
+    target_event: Option<std::sync::Arc<utils::eventfd::EventFd>>,
     #[cfg(target_os = "linux")]
     source_event: Option<Arc<OwnedFd>>,
     target_session: u32,
@@ -136,7 +136,7 @@ impl GuestGate {
         self.target_scope = scope;
     }
 
-    pub fn set_target_event(&mut self, event: Option<std::sync::Arc<std::os::fd::OwnedFd>>) {
+    pub fn set_target_event(&mut self, event: Option<std::sync::Arc<utils::eventfd::EventFd>>) {
         self.target_event = event;
     }
 
@@ -437,7 +437,7 @@ impl GuestGate {
         s.phase = next;
         s.error = error;
         if target_advanced && let Some(event) = &self.target_event {
-            notify(event);
+            let _ = event.write(1);
         }
     }
 }

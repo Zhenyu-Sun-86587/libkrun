@@ -4,7 +4,7 @@ use super::CTX_MAP;
 use devices::virtio::guest_gate::TargetScope;
 use std::io;
 use std::mem::size_of_val;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixDatagram;
 use std::sync::{Arc, Mutex};
 
@@ -103,7 +103,7 @@ pub unsafe extern "C" fn krun_set_guest_target_event_v1(ctx_id: u32, fd: i32) ->
     {
         return -libc::EINVAL;
     }
-    ctx.vmr.guest_target_event = Some(Arc::new(event));
+    ctx.vmr.guest_target_event = Some(Arc::new(unsafe { utils::eventfd::EventFd::from_raw_fd(event.into_raw_fd()) }));
     0
 }
 

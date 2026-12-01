@@ -6625,9 +6625,10 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
         ($label:expr) => {
             if lk_timing_on {
                 eprintln!(
-                    "[libkrun] {:28} {}ms",
+                    "[libkrun] {:28} {}ms unix_ms={}",
                     $label,
-                    t_libkrun.elapsed().as_millis()
+                    t_libkrun.elapsed().as_millis(),
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()
                 );
             }
         };

@@ -68,6 +68,7 @@ pub struct Vsock {
     /// A transport reset was posted; RX is held until the guest refills the
     /// event queue, which its driver does right after handling the event.
     pub(crate) awaiting_transport_reset_ack: bool,
+    target_event: Option<Arc<EventFd>>,
     /// Listener metadata captured after host handlers and RX producers stop.
     quiesced_listeners: Option<Vec<ListenerDesc>>,
     parked_snapshot_rebind: bool,
@@ -115,6 +116,7 @@ impl Vsock {
             pending_restore_listeners: Vec::new(),
             pending_transport_reset: false,
             awaiting_transport_reset_ack: false,
+            target_event: None,
             quiesced_listeners: None,
             parked_snapshot_rebind: false,
             reset_source_on_resume: false,
@@ -135,10 +137,11 @@ impl Vsock {
         Some((self.cid, self.muxer.parked_ports()?))
     }
 
-    pub fn defer_parked_backend(&mut self) -> Result<(), String> {
+    pub fn defer_parked_backend(&mut self, target_event: Option<Arc<EventFd>>) -> Result<(), String> {
         if self.is_activated() || self.parked_binding().is_none() {
             return Err("parked vsock requires a fresh Unix IPC device".into());
         }
+        self.target_event = target_event;
         self.defer_parked_backend = true;
         Ok(())
     }
@@ -252,16 +255,25 @@ impl Vsock {
         true
     }
 
+    pub(super) fn finish_transport_reset(&mut self) -> bool {
+        if !self.awaiting_transport_reset_ack || !self.parked_reset_acknowledged() {
+            return false;
+        }
+        self.awaiting_transport_reset_ack = false;
+        self.muxer.release_rx_after_transport_reset();
+        if let Some(event) = &self.target_event {
+            let _ = event.write(1);
+        }
+        true
+    }
+
     /// Open the target's own peer mappings only after the identity commit and
     /// the Guest driver has consumed the transport reset.
     pub fn publish_parked_backend(&mut self) -> Result<bool, String> {
         if !self.defer_parked_backend {
             return Ok(true);
         }
-        if self.awaiting_transport_reset_ack && self.parked_reset_acknowledged() {
-            self.awaiting_transport_reset_ack = false;
-            self.muxer.release_rx_after_transport_reset();
-        }
+        self.finish_transport_reset();
         if self.awaiting_transport_reset_ack || self.pending_transport_reset {
             return Ok(false);
         }

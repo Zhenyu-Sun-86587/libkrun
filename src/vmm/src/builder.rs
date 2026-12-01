@@ -2118,7 +2118,7 @@ fn build_microvm_with_memory(
             vsock
                 .lock()
                 .unwrap()
-                .defer_parked_backend()
+                .defer_parked_backend(vm_resources.guest_target_event.clone())
                 .map_err(StartMicrovmError::GuestMemoryMmap)?;
         }
     }

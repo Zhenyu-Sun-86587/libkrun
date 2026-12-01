@@ -187,7 +187,7 @@ pub struct VmResources {
     #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
     pub guest_target: Option<devices::virtio::guest_gate::TargetScope>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
-    pub guest_target_event: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
+    pub guest_target_event: Option<std::sync::Arc<utils::eventfd::EventFd>>,
     #[cfg(all(
         target_os = "linux",
         target_arch = "x86_64",

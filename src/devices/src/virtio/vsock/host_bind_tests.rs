@@ -1971,7 +1971,9 @@ fn relay_fork_keeps_only_the_source_relay_and_fences_the_child() {
         4, None, Some(HashMap::from([(relay_port, (target_path, false))])),
         TsiFlags::empty(), None, None, None, None, None,
     ).unwrap();
-    target.defer_parked_backend().unwrap();
+    let event = std::sync::Arc::new(utils::eventfd::EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap());
+    target.defer_parked_backend(Some(event.clone())).unwrap();
+    assert_eq!(event.read().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     let target_mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40000)]).unwrap();
     let target_rx = TestQueue::new(GuestAddress(0x4000), &target_mem, 8);
     let target_tx = TestQueue::new(GuestAddress(0x1000), &target_mem, 8);
@@ -1989,6 +1991,14 @@ fn relay_fork_keeps_only_the_source_relay_and_fences_the_child() {
     assert!(target.process_stream_tx());
     assert_eq!(target_tx.used.idx.get(), 1);
     assert!(target.muxer.proxy_map.read().unwrap().is_empty());
+
+    assert!(!target.finish_transport_reset());
+    target_ev.avail.ring[1].set(0);
+    target_ev.avail.idx.set(2);
+    assert!(target.finish_transport_reset());
+    assert_eq!(event.read().unwrap(), 1);
+    assert!(!target.finish_transport_reset());
+    assert_eq!(event.read().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
 
     relay.write_all(b"tail").unwrap();
     source.rearm_after_snapshot();
