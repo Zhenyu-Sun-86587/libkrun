@@ -2,6 +2,8 @@
 //! Host-controlled freezer mailbox. This transport has no DMA queues. Its
 //! session and guest acknowledgements belong to one live VMM.
 use std::io::{stderr, Write};
+#[cfg(target_os = "linux")]
+use std::{os::fd::{FromRawFd, OwnedFd}, sync::Arc};
 
 use super::{
     ActivateError, ActivateResult, DeviceQueue, InterruptTransport, QueueConfig, VirtioDevice,
@@ -81,6 +83,8 @@ pub struct GuestGate {
     target_scope: Option<TargetScope>,
     target_bound: bool,
     target_event: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
+    #[cfg(target_os = "linux")]
+    source_event: Option<Arc<OwnedFd>>,
     target_session: u32,
     target_done: bool,
     identity_frame: [u8; 256],
@@ -102,6 +106,8 @@ impl Default for GuestGate {
             target_scope: None,
             target_bound: false,
             target_event: None,
+            #[cfg(target_os = "linux")]
+            source_event: None,
             target_session: 1,
             target_done: false,
             identity_frame: [0; 256],
@@ -154,6 +160,27 @@ impl GuestGate {
         self.session
             .as_ref()
             .is_some_and(|s| s.phase == Phase::Released && s.number == number && s.nonce == nonce)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn watch_source_release(&mut self, number: u32, nonce: u128) -> Result<Option<Arc<OwnedFd>>, String> {
+        let session = self.session.as_ref()
+            .filter(|s| s.number == number && s.nonce == nonce)
+            .ok_or("ESTALE unknown Guest release session")?;
+        match session.phase {
+            Phase::Released => Ok(None),
+            Phase::Releasing => {
+                if self.source_event.is_none() {
+                    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+                    if fd < 0 {
+                        return Err(format!("EIO source event: {}", std::io::Error::last_os_error()));
+                    }
+                    self.source_event = Some(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
+                }
+                Ok(self.source_event.clone())
+            }
+            _ => Err(format!("EIO Guest release is in phase {}", session.phase.wire())),
+        }
     }
 
     pub fn source_status(&self) -> (u32, &'static str, bool) {
@@ -249,6 +276,8 @@ impl GuestGate {
                 }
                 self.network_park = false;
                 self.anchor.fill(0);
+                #[cfg(target_os = "linux")]
+                { self.source_event = None; }
                 self.session = Some(Session {
                     number,
                     nonce,
@@ -383,18 +412,28 @@ impl GuestGate {
         }
         let target_advanced = matches!(next, Phase::IdentityReady | Phase::FailedHeld)
             || s.phase == Phase::Activating && next == Phase::Released;
+        #[cfg(target_os = "linux")]
+        if s.phase == Phase::Releasing && next.terminal() {
+            if let Some(event) = self.source_event.take() {
+                notify(&event);
+            }
+        }
         if s.phase == Phase::Activating && next == Phase::Released {
             self.target_done = true;
         }
         s.phase = next;
         s.error = error;
         if target_advanced && let Some(event) = &self.target_event {
-            use std::os::fd::AsRawFd;
-            let value = 1u64.to_ne_bytes();
-            // This optional, nonblocking event never carries authority.
-            unsafe { libc::write(event.as_raw_fd(), value.as_ptr().cast(), value.len()) };
+            notify(event);
         }
     }
+}
+
+fn notify(event: &std::os::fd::OwnedFd) {
+    use std::os::fd::AsRawFd;
+    let value = 1u64.to_ne_bytes();
+    // The nonblocking event only tells its owner to observe the scoped state.
+    unsafe { libc::write(event.as_raw_fd(), value.as_ptr().cast(), value.len()) };
 }
 
 impl VirtioDevice for GuestGate {

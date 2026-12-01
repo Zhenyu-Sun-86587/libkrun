@@ -2143,7 +2143,7 @@ fn handle_control_stream(
                 feature = "blk",
                 not(feature = "tee")
             ))]
-            if (verb.starts_with("CAPTURE_KERNEL_") || verb == "STANDBY_FORK_ENTER")
+            if (verb.starts_with("CAPTURE_KERNEL_") || matches!(verb.as_str(), "STANDBY_FORK_ENTER" | "STANDBY_WAKE_WAIT"))
                 && !vmm::retained_fds::worker_recovery_peer(&stream)
             {
                 let _ = stream.write_all(b"ERR EPERM capture requires the Worker control peer\n");
@@ -2179,6 +2179,7 @@ fn handle_control_stream(
                         | "STANDBY_FORK_ENTER"
                         | "STANDBY_QUERY"
                         | "STANDBY_WAKE"
+                        | "STANDBY_WAKE_WAIT"
                         | "GUEST_GATE_QUERY"
                         | "PRECOPY_ABORT"
                 )
@@ -2354,6 +2355,34 @@ fn handle_control_stream(
                     feature = "blk",
                     not(feature = "tee")
                 ))]
+                "STANDBY_WAKE_WAIT" => {
+                    let wake = vmm.lock().unwrap().standby_wake_event(_arg);
+                    match wake {
+                        Ok((answer, None)) => answer,
+                        Ok((waiting, Some(event))) => {
+                            use std::os::fd::AsRawFd;
+                            let vmm = Arc::clone(vmm);
+                            let scope = _arg.to_owned();
+                            let _ = std::thread::Builder::new().name("krun source-ack".into()).spawn(move || {
+                                let mut event = libc::pollfd {
+                                    fd: event.as_raw_fd(),
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                };
+                                let response = if unsafe { libc::poll(&mut event, 1, 1000) } > 0 {
+                                    vmm.lock().unwrap().standby_control("STANDBY_WAKE", &scope)
+                                        .unwrap_or_else(|error| format!("ERR {error}\n"))
+                                } else {
+                                    waiting
+                                };
+                                let _ = stream.write_all(response.as_bytes());
+                            });
+                            return;
+                        }
+                        Err(error) => format!("ERR {error}\n"),
+                    }
+                }
+                #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk", not(feature = "tee")))]
                 "STANDBY_ENTER" | "STANDBY_FORK_ENTER" | "STANDBY_QUERY" | "STANDBY_WAKE" => vmm
                     .lock()
                     .unwrap()

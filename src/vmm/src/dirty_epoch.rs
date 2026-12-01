@@ -114,7 +114,6 @@ impl PrecopyRoundExport {
 pub(crate) struct DirtyEpochSession {
     pub(crate) session: u32,
     pub(crate) nonce: u128,
-    pub(crate) manual_protect: bool,
     pub(crate) epoch: u32,
     regions: Vec<DirtyRegionLayout>,
     total_ram_bytes: u64,
@@ -126,7 +125,7 @@ pub(crate) struct DirtyEpochSession {
     /// Union of all 4 KiB pages seen dirty in any earlier round, per region.
     seen_dirty_pages: Vec<Vec<u64>>,
     /// Per-region bitmask of 4 KiB pages whose KVM write-protection has been
-    /// armed (`KVM_CLEAR_DIRTY_LOG` called, or legacy auto-protect active).
+    /// armed via `KVM_CLEAR_DIRTY_LOG`.
     /// Pages with bit=0 still have `KVM_DIRTY_LOG_INITIALLY_SET` pending and
     /// their chunks remain marked in `pending_chunks`.
     armed_pages: Vec<Vec<u64>>,
@@ -352,7 +351,11 @@ impl Vmm {
             total_ram_bytes = total_ram_bytes.saturating_add(region.len());
         }
 
-        let blocker = self.dirty_epoch_blocker().err();
+        let blocker = if manual_protect_available {
+            self.dirty_epoch_blocker().err()
+        } else {
+            Some("KVM manual dirty log protection is unavailable".into())
+        };
         DirtyEpochCoverage {
             supported: blocker.is_none(),
             blocker,
@@ -469,21 +472,19 @@ impl Vmm {
     fn harvest_dirty_bitmaps(
         &mut self,
         rearm: bool,
-    ) -> Result<(HarvestCounts, Vec<Vec<u64>>), String> {
+    ) -> Result<HarvestCounts, String> {
         let started = Instant::now();
-        let (manual_protect, regions) = {
-            let s = self
-                .dirty_epoch
-                .as_ref()
-                .ok_or("no active dirty epoch session")?;
-            (s.manual_protect, s.regions.clone())
-        };
+        let regions = self
+            .dirty_epoch
+            .as_ref()
+            .ok_or("no active dirty epoch session")?
+            .regions
+            .clone();
 
         let mut kvm_dirty_pages = 0u64;
         let mut userspace_dirty_pages = 0u64;
         let mut combined_dirty_pages = 0u64;
         let mut repeated_dirty_pages = 0u64;
-        let mut combined_per_region = Vec::with_capacity(regions.len());
 
         let mem_regions: Vec<_> = self.guest_memory.iter().collect();
         if mem_regions.len() != regions.len() {
@@ -493,12 +494,8 @@ impl Vmm {
         for (idx, (layout, region)) in regions.iter().zip(mem_regions.iter()).enumerate() {
             let total_pages = (layout.length as usize) / PAGE_SIZE;
             let needed_words = total_pages.div_ceil(64);
-            let slot_has_armed_pages = {
-                let armed = &self.dirty_epoch.as_ref().unwrap().armed_pages[idx];
-                armed.iter().any(|&w| w != 0)
-            };
-
-            let mut kvm_bm = if manual_protect && !slot_has_armed_pages {
+            let armed = &self.dirty_epoch.as_ref().unwrap().armed_pages[idx];
+            let mut kvm_bm = if armed.iter().all(|&word| word == 0) {
                 // No pages in this slot have been armed yet; their dirty bits
                 // are still 1 from KVM_DIRTY_LOG_INITIALLY_SET and their
                 // chunks are already marked pending.
@@ -508,21 +505,15 @@ impl Vmm {
                     .vm
                     .get_dirty_log_slot(layout.slot, layout.length)
                     .map_err(|e| format!("KVM_GET_DIRTY_LOG slot {}: {e}", layout.slot))?;
-                if manual_protect {
-                    let armed = &self.dirty_epoch.as_ref().unwrap().armed_pages[idx];
-                    for (word, &mask) in raw.iter_mut().zip(armed.iter()) {
-                        *word &= mask;
-                    }
-                    if rearm && raw.iter().any(|&w| w != 0) {
-                        // Re-arm KVM write-protection ONLY for already-armed
-                        // dirty pages, strictly BEFORE reading RAM.
-                        let mut clear_bm = raw.clone();
-                        self.vm
-                            .clear_dirty_log_slot(layout.slot, layout.length, &mut clear_bm)
-                            .map_err(|e| {
-                                format!("KVM_CLEAR_DIRTY_LOG slot {}: {e}", layout.slot)
-                            })?;
-                    }
+                for (word, &mask) in raw.iter_mut().zip(armed) {
+                    *word &= mask;
+                }
+                if rearm && raw.iter().any(|&word| word != 0) {
+                    // Re-arm already-armed dirty pages before reading RAM.
+                    let mut clear_bm = raw.clone();
+                    self.vm
+                        .clear_dirty_log_slot(layout.slot, layout.length, &mut clear_bm)
+                        .map_err(|e| format!("KVM_CLEAR_DIRTY_LOG slot {}: {e}", layout.slot))?;
                 }
                 raw
             };
@@ -562,19 +553,15 @@ impl Vmm {
             }
 
             mark_dirty_chunks_for_bitmap(layout, &combined, &mut session.pending_chunks);
-            combined_per_region.push(combined);
         }
 
-        Ok((
-            HarvestCounts {
-                kvm_dirty_pages,
-                userspace_dirty_pages,
-                combined_dirty_pages,
-                repeated_dirty_pages,
-                harvest_us: started.elapsed().as_micros() as u64,
-            },
-            combined_per_region,
-        ))
+        Ok(HarvestCounts {
+            kvm_dirty_pages,
+            userspace_dirty_pages,
+            combined_dirty_pages,
+            repeated_dirty_pages,
+            harvest_us: started.elapsed().as_micros() as u64,
+        })
     }
 
     /// Start a new x86_64 KVM bitmap dirty-epoch session on a live VM.
@@ -591,7 +578,9 @@ impl Vmm {
         let total_ram_bytes: u64 = regions.iter().map(|r| r.length).sum();
         let total_chunks = (total_ram_bytes as usize).div_ceil(CHUNK_SIZE);
 
-        let manual_protect = self.vm.enable_manual_dirty_log_protect();
+        if !self.vm.enable_manual_dirty_log_protect() {
+            return Err("ENOTSUP KVM manual dirty log protection is unavailable".into());
+        }
 
         // The guest can report free pages while idle, including during the
         // first baseline read. A discard bypasses KVM dirty logging. Hold the
@@ -617,53 +606,18 @@ impl Vmm {
             return Err(format!("EIO enable KVM dirty logging: {e}"));
         }
 
-        // With `KVM_DIRTY_LOG_INITIALLY_SET` (`manual_protect == true`), KVM
-        // initializes every dirty bit to 1 without eagerly splitting 2 MiB TDP
-        // huge pages up front. Each chunk is armed via `KVM_CLEAR_DIRTY_LOG`
-        // lazily and strictly BEFORE its bytes are read in a live round,
-        // avoiding multi-second `tdp_mmu_split_huge_pages_root` stalls at start.
-        // In legacy auto-reprotect mode, `KVM_SET_USER_MEMORY_REGION` already
-        // write-protected all slots; drain the initial bitmap once.
-        if !manual_protect {
-            for layout in &regions {
-                if let Err(e) = self
-                    .vm
-                    .get_dirty_log_slot(layout.slot, layout.length)
-                    .map(|_| ())
-                    .map_err(|e| format!("arm KVM_GET_DIRTY_LOG slot {}: {e}", layout.slot))
-                {
-                    self.disable_dirty_tracking_hardware();
-                    return Err(format!("EIO {e}"));
-                }
-            }
-        }
-
+        // INITIALLY_SET avoids splitting huge pages before the baseline sweep.
+        // The live reader arms each chunk before reading its bytes.
         let seen_dirty_pages: Vec<Vec<u64>> = regions
             .iter()
             .map(|r| vec![0u64; ((r.length as usize) / PAGE_SIZE).div_ceil(64)])
             .collect();
-        let armed_pages: Vec<Vec<u64>> = regions
-            .iter()
-            .map(|r| {
-                let total_pages = (r.length as usize) / PAGE_SIZE;
-                let words = total_pages.div_ceil(64);
-                if manual_protect {
-                    vec![0u64; words]
-                } else {
-                    let mut mask = vec![!0u64; words];
-                    let rem = (total_pages % 64) as u32;
-                    if rem != 0 && !mask.is_empty() {
-                        mask[words - 1] = (1u64 << rem) - 1;
-                    }
-                    mask
-                }
-            })
-            .collect();
+        let armed_pages = seen_dirty_pages.clone();
 
         let coverage = DirtyEpochCoverage {
             supported: true,
             blocker: None,
-            manual_protect_available: manual_protect,
+            manual_protect_available: true,
             page_size: PAGE_SIZE,
             chunk_size: CHUNK_SIZE,
             total_ram_bytes,
@@ -679,7 +633,6 @@ impl Vmm {
         self.dirty_epoch = Some(DirtyEpochSession {
             session,
             nonce,
-            manual_protect,
             epoch: 0,
             regions,
             total_ram_bytes,
@@ -690,7 +643,7 @@ impl Vmm {
             tainted_reason: None,
             seen_dirty_pages,
             armed_pages,
-            armed_chunks: vec![!manual_protect; total_chunks],
+            armed_chunks: vec![false; total_chunks],
             pending_chunks: vec![true; total_chunks],
             baseline_cursor: 0,
         });
@@ -702,16 +655,13 @@ impl Vmm {
     /// `KVM_CLEAR_DIRTY_LOG` ioctl per touched memslot, avoiding per-chunk
     /// global KVM TLB flushes while keeping huge-page splits bounded per round.
     fn arm_chunk_batch(&mut self, chunk_indices: &[usize]) -> Result<(), String> {
-        let (manual_protect, total_ram_bytes, regions) = {
+        let (total_ram_bytes, regions) = {
             let s = self
                 .dirty_epoch
                 .as_ref()
                 .ok_or("no active dirty epoch session")?;
-            (s.manual_protect, s.total_ram_bytes, s.regions.clone())
+            (s.total_ram_bytes, s.regions.clone())
         };
-        if !manual_protect {
-            return Ok(());
-        }
 
         let mut to_clear: Vec<Option<(u64, u64, Vec<u64>)>> = vec![None; regions.len()];
         let mut newly_armed_chunks = Vec::new();
@@ -740,12 +690,13 @@ impl Vmm {
                     });
                     entry.0 = entry.0.min(start_page);
                     entry.1 = entry.1.max(end_page);
-                    for p in start_page..end_page {
-                        let w = (p / 64) as usize;
-                        let bit = 1u64 << (p % 64);
-                        if (s.armed_pages[ridx][w] & bit) == 0 {
-                            entry.2[w] |= bit;
-                        }
+                    for word in start_page / 64..end_page.div_ceil(64) {
+                        let base = word * 64;
+                        let first = start_page.max(base) - base;
+                        let last = end_page.min(base + 64) - base;
+                        let mask = (u64::MAX << first) & (u64::MAX >> (64 - last));
+                        let index = word as usize;
+                        entry.2[index] |= mask & !s.armed_pages[ridx][index];
                     }
                 }
             }
@@ -816,7 +767,7 @@ impl Vmm {
         if self.run_state != VmmRunState::Running {
             return Err("EBUSY VM is not running".into());
         }
-        let (manual_protect, regions, total_ram_bytes, total_chunks) = {
+        let (regions, total_ram_bytes, total_chunks) = {
             let s = self
                 .dirty_epoch
                 .as_ref()
@@ -833,7 +784,6 @@ impl Vmm {
                 let descs = s.region_descs();
                 let total_ram = s.total_ram_bytes;
                 let total_c = s.total_chunks;
-                let mp = s.manual_protect;
                 self.abort_dirty_epoch();
                 let header = format!(
                     "OK {}\n",
@@ -842,7 +792,7 @@ impl Vmm {
                         "session": session_id,
                         "hold_token": format!("{nonce:032x}"),
                         "round": expected_round,
-                        "manual_protect": mp,
+                        "manual_protect": true,
                         "tainted": true,
                         "taint_reason": reason,
                         "regions": descs,
@@ -868,11 +818,11 @@ impl Vmm {
                     payload: Vec::new(),
                 });
             }
-            (s.manual_protect, s.regions.clone(), s.total_ram_bytes, s.total_chunks)
+            (s.regions.clone(), s.total_ram_bytes, s.total_chunks)
         };
 
         // Always harvest + re-arm strictly BEFORE reading guest RAM bytes.
-        let (counts, _) = self.harvest_dirty_bitmaps(true)?;
+        let counts = self.harvest_dirty_bitmaps(true)?;
 
         // Check taint again after harvest in case a balloon/DAX/remap mutation
         // raced with the harvest.
@@ -890,7 +840,7 @@ impl Vmm {
                     "session": session_id,
                     "hold_token": format!("{nonce:032x}"),
                     "round": expected_round,
-                    "manual_protect": manual_protect,
+                    "manual_protect": true,
                     "tainted": true,
                     "taint_reason": reason,
                     "regions": descs,
@@ -1030,7 +980,7 @@ impl Vmm {
                     "session": session_id,
                     "hold_token": format!("{nonce:032x}"),
                     "round": expected_round,
-                    "manual_protect": manual_protect,
+                    "manual_protect": true,
                     "tainted": true,
                     "taint_reason": reason,
                     "regions": descs,
@@ -1069,7 +1019,7 @@ impl Vmm {
                 "session": session_id,
                 "hold_token": format!("{nonce:032x}"),
                 "round": expected_round,
-                "manual_protect": manual_protect,
+                "manual_protect": true,
                 "tainted": false,
                 "taint_reason": serde_json::Value::Null,
                 "regions": descs,
@@ -1101,154 +1051,57 @@ impl Vmm {
     /// Always disables KVM dirty logging and userspace `TrackedBitmap` before
     /// returning.
     pub fn finish_frozen_dirty_epoch(&mut self) -> Option<FrozenDirtyDelta> {
-        let meta = {
-            let s = self.dirty_epoch.as_ref()?;
-            (
-                s.session,
-                s.nonce,
-                s.epoch,
-                s.manual_protect,
-                s.region_descs(),
-                s.total_ram_bytes,
-                s.total_chunks,
-            )
+        let session = self.dirty_epoch.as_ref()?;
+        let mut result = FrozenDirtyDelta {
+            session: session.session,
+            hold_token: format!("{:032x}", session.nonce),
+            epoch: session.epoch + 1,
+            manual_protect: true,
+            coverage_verified: false,
+            taint_reason: None,
+            regions: session.region_descs(),
+            total_ram_bytes: session.total_ram_bytes,
+            chunk_size: CHUNK_SIZE,
+            total_chunks: session.total_chunks,
+            kvm_dirty_pages: 0,
+            userspace_dirty_pages: 0,
+            combined_dirty_pages: 0,
+            repeated_dirty_pages: 0,
+            dirty_chunks: Vec::new(),
+            harvest_us: 0,
         };
-        let (session_id, nonce, prev_epoch, manual_protect, regions, total_ram_bytes, total_chunks) =
-            meta;
-
-        let taint_before = if self.run_state != VmmRunState::Paused || !self.devices_quiesced {
-            Some("VM is not paused and device-quiesced at frozen harvest".into())
-        } else {
-            self.dirty_epoch
-                .as_ref()
-                .and_then(|s| self.check_session_taint(s))
-        };
-
-        let taint_dirty_chunks = if total_chunks <= 4096 {
-            (0..total_chunks).collect()
-        } else {
-            Vec::new()
-        };
-
-        let result = if let Some(reason) = taint_before {
-            FrozenDirtyDelta {
-                session: session_id,
-                hold_token: format!("{nonce:032x}"),
-                epoch: prev_epoch + 1,
-                manual_protect,
-                coverage_verified: false,
-                taint_reason: Some(reason),
-                regions,
-                total_ram_bytes,
-                chunk_size: CHUNK_SIZE,
-                total_chunks,
-                kvm_dirty_pages: 0,
-                userspace_dirty_pages: 0,
-                combined_dirty_pages: 0,
-                repeated_dirty_pages: 0,
-                dirty_chunks: taint_dirty_chunks,
-                harvest_us: 0,
+        let harvest = (|| {
+            if self.run_state != VmmRunState::Paused || !self.devices_quiesced {
+                return Err("VM is not paused and device-quiesced at frozen harvest".into());
             }
-        } else {
-            match self.harvest_dirty_bitmaps(false) {
-                Ok((counts, _)) => {
-                    let taint_after = self
-                        .dirty_epoch
-                        .as_ref()
-                        .and_then(|s| self.check_session_taint(s));
-                    if let Some(reason) = taint_after {
-                        FrozenDirtyDelta {
-                            session: session_id,
-                            hold_token: format!("{nonce:032x}"),
-                            epoch: prev_epoch + 1,
-                            manual_protect,
-                            coverage_verified: false,
-                            taint_reason: Some(reason),
-                            regions,
-                            total_ram_bytes,
-                            chunk_size: CHUNK_SIZE,
-                            total_chunks,
-                            kvm_dirty_pages: counts.kvm_dirty_pages,
-                            userspace_dirty_pages: counts.userspace_dirty_pages,
-                            combined_dirty_pages: counts.combined_dirty_pages,
-                            repeated_dirty_pages: counts.repeated_dirty_pages,
-                            dirty_chunks: taint_dirty_chunks,
-                            harvest_us: counts.harvest_us,
-                        }
-                    } else {
-                        let dirty_chunks: Vec<usize> = self
-                            .dirty_epoch
-                            .as_ref()
-                            .unwrap()
-                            .pending_chunks
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, &p)| p.then_some(i))
-                            .collect();
-                        if dirty_chunks.len() > 4096 {
-                            FrozenDirtyDelta {
-                                session: session_id,
-                                hold_token: format!("{nonce:032x}"),
-                                epoch: prev_epoch + 1,
-                                manual_protect,
-                                coverage_verified: false,
-                                taint_reason: Some(
-                                    "final dirty chunk count exceeds control header limit".into(),
-                                ),
-                                regions,
-                                total_ram_bytes,
-                                chunk_size: CHUNK_SIZE,
-                                total_chunks,
-                                kvm_dirty_pages: counts.kvm_dirty_pages,
-                                userspace_dirty_pages: counts.userspace_dirty_pages,
-                                combined_dirty_pages: counts.combined_dirty_pages,
-                                repeated_dirty_pages: counts.repeated_dirty_pages,
-                                dirty_chunks: Vec::new(),
-                                harvest_us: counts.harvest_us,
-                            }
-                        } else {
-                            FrozenDirtyDelta {
-                                session: session_id,
-                                hold_token: format!("{nonce:032x}"),
-                                epoch: prev_epoch + 1,
-                                manual_protect,
-                                coverage_verified: true,
-                                taint_reason: None,
-                                regions,
-                                total_ram_bytes,
-                                chunk_size: CHUNK_SIZE,
-                                total_chunks,
-                                kvm_dirty_pages: counts.kvm_dirty_pages,
-                                userspace_dirty_pages: counts.userspace_dirty_pages,
-                                combined_dirty_pages: counts.combined_dirty_pages,
-                                repeated_dirty_pages: counts.repeated_dirty_pages,
-                                dirty_chunks,
-                                harvest_us: counts.harvest_us,
-                            }
-                        }
-                    }
-                }
-                Err(err) => FrozenDirtyDelta {
-                    session: session_id,
-                    hold_token: format!("{nonce:032x}"),
-                    epoch: prev_epoch + 1,
-                    manual_protect,
-                    coverage_verified: false,
-                    taint_reason: Some(err),
-                    regions,
-                    total_ram_bytes,
-                    chunk_size: CHUNK_SIZE,
-                    total_chunks,
-                    kvm_dirty_pages: 0,
-                    userspace_dirty_pages: 0,
-                    combined_dirty_pages: 0,
-                    repeated_dirty_pages: 0,
-                    dirty_chunks: taint_dirty_chunks,
-                    harvest_us: 0,
-                },
+            if let Some(reason) = self.check_session_taint(self.dirty_epoch.as_ref().unwrap()) {
+                return Err(reason);
             }
-        };
-
+            let counts = self.harvest_dirty_bitmaps(false)?;
+            result.kvm_dirty_pages = counts.kvm_dirty_pages;
+            result.userspace_dirty_pages = counts.userspace_dirty_pages;
+            result.combined_dirty_pages = counts.combined_dirty_pages;
+            result.repeated_dirty_pages = counts.repeated_dirty_pages;
+            result.harvest_us = counts.harvest_us;
+            let session = self.dirty_epoch.as_ref().unwrap();
+            if let Some(reason) = self.check_session_taint(session) {
+                return Err(reason);
+            }
+            let dirty: Vec<_> = session.pending_chunks.iter().enumerate()
+                .filter_map(|(i, &pending)| pending.then_some(i))
+                .collect();
+            if dirty.len() > 4096 {
+                return Err("final dirty chunk count exceeds control header limit".into());
+            }
+            Ok(dirty)
+        })();
+        match harvest {
+            Ok(dirty) => {
+                result.dirty_chunks = dirty;
+                result.coverage_verified = true;
+            }
+            Err(reason) => result.taint_reason = Some(reason),
+        }
         self.abort_dirty_epoch();
         Some(result)
     }
@@ -1508,11 +1361,8 @@ mod tests {
         out
     }
 
-    fn verify_vcpu_multi_round(force_legacy: bool) {
+    fn verify_vcpu_multi_round() {
         let mut vmm = make_test_vmm(&[(0x0, 2 * CHUNK_SIZE), (0x40_0000, 2 * CHUNK_SIZE)]);
-        if force_legacy {
-            vmm.vm.force_legacy_dirty_log_for_test();
-        }
         // 16-bit real mode: mov [bx], al; hlt
         vmm.guest_memory
             .write_slice(&[0x88, 0x07, 0xf4], GuestAddress(0))
@@ -1524,7 +1374,7 @@ mod tests {
 
         let cov = vmm.start_dirty_epoch(1, 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff01).unwrap();
         assert!(cov.supported);
-        assert_eq!(cov.manual_protect_available, !force_legacy);
+        assert!(cov.manual_protect_available);
         assert!(vmm.vm.dirty_logging_enabled());
 
         let mut shadow = vec![0u8; 4 * CHUNK_SIZE];
@@ -1533,8 +1383,7 @@ mod tests {
         // In manual_protect mode (KVM_DIRTY_LOG_INITIALLY_SET), chunks are
         // armed lazily strictly before Round 1 reads them, so Round 1 reports
         // 0 newly-armed dirty pages while still capturing both writes in the
-        // baseline sweep and arming all 4 chunks for Round 2+. In legacy mode,
-        // start_dirty_epoch already write-protected all pages so Round 1 sees 2.
+        // baseline sweep and arming all 4 chunks for Round 2+.
         run_real_mode_write(&mut vcpu, 0x4000, 0x11);
         run_real_mode_write(&mut vcpu, 0x5000, 0x22);
         let r1 = vmm
@@ -1542,10 +1391,7 @@ mod tests {
             .unwrap();
         let (m1, p1) = parse_round_export(&r1);
         assert_eq!(m1["tainted"], false);
-        assert_eq!(
-            m1["kvm_dirty_pages"].as_u64().unwrap(),
-            if force_legacy { 2 } else { 0 }
-        );
+        assert_eq!(m1["kvm_dirty_pages"], 0);
         assert_eq!(m1["userspace_dirty_pages"].as_u64().unwrap(), 0);
         apply_round_to_shadow(&mut shadow, &m1, p1);
         assert_eq!(shadow[0x4000], 0x11);
@@ -1560,17 +1406,13 @@ mod tests {
         let (m2, p2) = parse_round_export(&r2);
         assert_eq!(m2["tainted"], false);
         assert_eq!(m2["kvm_dirty_pages"].as_u64().unwrap(), 2);
-        assert_eq!(
-            m2["repeated_dirty_pages"].as_u64().unwrap(),
-            if force_legacy { 1 } else { 0 },
-            "repeated dirty page accounting must match mode"
-        );
+        assert_eq!(m2["repeated_dirty_pages"], 0);
         assert_eq!(m2["data_chunks"].as_array().unwrap().len(), 1);
         apply_round_to_shadow(&mut shadow, &m2, p2);
         assert_eq!(shadow[0x4000], 0x33);
         assert_eq!(shadow[0x6000], 0x44);
 
-        // Round 3: REPEATED write to SAME page 4 (0x4000) AGAIN (repeated in BOTH modes).
+        // Round 3: REPEATED write to SAME page 4 (0x4000) AGAIN.
         run_real_mode_write(&mut vcpu, 0x4000, 0x55);
         let r3 = vmm
             .read_live_dirty_epoch_round(1, 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff01, 3, None)
@@ -1595,7 +1437,7 @@ mod tests {
         let final_delta = vmm.finish_frozen_dirty_epoch().expect("frozen delta");
         assert!(final_delta.coverage_verified);
         assert_eq!(final_delta.taint_reason, None);
-        assert_eq!(final_delta.manual_protect, !force_legacy);
+        assert!(final_delta.manual_protect);
         assert_eq!(final_delta.kvm_dirty_pages, 2);
         assert_eq!(final_delta.repeated_dirty_pages, 1);
         assert_eq!(final_delta.dirty_chunks, vec![0]);
@@ -1611,12 +1453,19 @@ mod tests {
 
     #[test]
     fn kvm_vcpu_multi_round_repeated_writes_manual_protect() {
-        verify_vcpu_multi_round(false);
+        verify_vcpu_multi_round();
     }
 
     #[test]
-    fn kvm_vcpu_multi_round_repeated_writes_legacy_auto_reprotect() {
-        verify_vcpu_multi_round(true);
+    fn kvm_precopy_without_manual_protect_requires_full_capture() {
+        let mut vmm = make_test_vmm(&[(0x0, 2 * CHUNK_SIZE)]);
+        vmm.vm.disable_manual_dirty_log_for_test();
+        let coverage = vmm.dirty_epoch_coverage();
+        assert!(!coverage.supported);
+        assert!(!coverage.manual_protect_available);
+        assert!(vmm.start_dirty_epoch(1, 1).err().unwrap().starts_with("ENOTSUP"));
+        assert!(!vmm.vm.dirty_logging_enabled());
+        assert!(vmm.finish_frozen_dirty_epoch().is_none());
     }
 
     #[test]
@@ -1932,7 +1781,7 @@ mod tests {
         let arm_16m_us = t_arm.elapsed().as_micros() as u64;
 
         // Idle harvest (0 dirty pages) on 512 MiB slot.
-        let (idle_counts, _) = vmm.harvest_dirty_bitmaps(true).unwrap();
+        let idle_counts = vmm.harvest_dirty_bitmaps(true).unwrap();
         assert_eq!(idle_counts.kvm_dirty_pages, 0);
 
         // First-write fault overhead vs second-write within same epoch (dirty logging ON, manual protect), 5 rounds.
@@ -1946,7 +1795,7 @@ mod tests {
             let tw2 = Instant::now();
             run_vcpu_touch(&mut vcpu, 0x100_0000, TOUCH_PAGES, 0x30 + i);
             manual_rewrite_same_epoch_us.push(tw2.elapsed().as_micros() as u64);
-            let (counts, _) = vmm.harvest_dirty_bitmaps(true).unwrap();
+            let counts = vmm.harvest_dirty_bitmaps(true).unwrap();
             assert_eq!(counts.kvm_dirty_pages, TOUCH_PAGES as u64);
             manual_harvest_us.push(counts.harvest_us);
         }
@@ -1954,46 +1803,15 @@ mod tests {
         vmm.abort_dirty_epoch();
         let disable_us = t_dis.elapsed().as_micros() as u64;
 
-        // 3) Legacy auto-reprotect mode on a fresh 512 MiB VM.
-        let mut vmm_legacy = make_test_vmm(&[(0x0, SLOT_BYTES)]);
-        vmm_legacy.vm.force_legacy_dirty_log_for_test();
-        vmm_legacy
-            .guest_memory
-            .write_slice(code, GuestAddress(0x1000))
-            .unwrap();
-        let mut vcpu_legacy = vmm_legacy.vm.fd().create_vcpu(0).unwrap();
-        run_vcpu_touch(&mut vcpu_legacy, 0x100_0000, TOUCH_PAGES, 0x01);
-
-        let t_en_leg = Instant::now();
-        let cov_leg = vmm_legacy.start_dirty_epoch(1, token).unwrap();
-        let enable_legacy_us = t_en_leg.elapsed().as_micros() as u64;
-        assert!(!cov_leg.manual_protect_available);
-        let mut legacy_write_us = Vec::new();
-        let mut legacy_harvest_us = Vec::new();
-        for i in 0..5u8 {
-            let tw = Instant::now();
-            run_vcpu_touch(&mut vcpu_legacy, 0x100_0000, TOUCH_PAGES, 0x40 + i);
-            legacy_write_us.push(tw.elapsed().as_micros() as u64);
-            let (counts, _) = vmm_legacy.harvest_dirty_bitmaps(true).unwrap();
-            assert_eq!(counts.kvm_dirty_pages, TOUCH_PAGES as u64);
-            legacy_harvest_us.push(counts.harvest_us);
-        }
-        vmm_legacy.abort_dirty_epoch();
-
         let manual_w_avg: u64 = manual_write_us.iter().sum::<u64>() / manual_write_us.len() as u64;
         let manual_rw_avg: u64 = manual_rewrite_same_epoch_us.iter().sum::<u64>()
             / manual_rewrite_same_epoch_us.len() as u64;
         let manual_h_avg: u64 =
             manual_harvest_us.iter().sum::<u64>() / manual_harvest_us.len() as u64;
-        let legacy_w_avg: u64 = legacy_write_us.iter().sum::<u64>() / legacy_write_us.len() as u64;
-        let legacy_h_avg: u64 =
-            legacy_harvest_us.iter().sum::<u64>() / legacy_harvest_us.len() as u64;
-
         eprintln!(
             "DIRTY_EPOCH_BENCH slot_mib=512 touch_pages={TOUCH_PAGES} \
              off_write_us={off_us} enable_manual_us={enable_manual_us} arm_16m_us={arm_16m_us} disable_us={disable_us} \
-             idle_harvest_512m_us={} manual_first_write_us={manual_w_avg} manual_same_epoch_rewrite_us={manual_rw_avg} manual_harvest_us={manual_h_avg} \
-             enable_legacy_us={enable_legacy_us} legacy_first_write_us={legacy_w_avg} legacy_harvest_us={legacy_h_avg}",
+             idle_harvest_512m_us={} manual_first_write_us={manual_w_avg} manual_same_epoch_rewrite_us={manual_rw_avg} manual_harvest_us={manual_h_avg}",
             idle_counts.harvest_us
         );
     }

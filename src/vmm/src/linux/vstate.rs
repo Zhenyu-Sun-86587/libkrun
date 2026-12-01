@@ -1014,51 +1014,30 @@ impl Vm {
         let avail = self
             .fd
             .check_extension_raw(KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2.into());
-        avail > 0 && ((avail as u64) & KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE) != 0
+        let required = KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE | KVM_DIRTY_LOG_INITIALLY_SET;
+        avail > 0 && ((avail as u64) & required) == required
     }
 
     #[cfg(all(test, target_arch = "x86_64", not(feature = "tee")))]
-    pub fn force_legacy_dirty_log_for_test(&mut self) {
+    pub fn disable_manual_dirty_log_for_test(&mut self) {
         self.manual_dirty_log_protect = Some(false);
     }
 
     /// Negotiate `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2` on this VM fd if the host
-    /// kernel supports it, returning `true` when manual `KVM_CLEAR_DIRTY_LOG`
-    /// re-arming is active and `false` when falling back to legacy automatic
-    /// re-protection on `KVM_GET_DIRTY_LOG`.
+    /// kernel supports manual re-arming and initially-set dirty bits.
     #[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
     pub fn enable_manual_dirty_log_protect(&mut self) -> bool {
         if let Some(enabled) = self.manual_dirty_log_protect {
             return enabled;
         }
-        let avail = self
-            .fd
-            .check_extension_raw(KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2.into());
-        if avail > 0 {
-            let flags = (avail as u64)
-                & (KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE | KVM_DIRTY_LOG_INITIALLY_SET);
-            if (flags & KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE) != 0 {
-                let cap = kvm_enable_cap {
-                    cap: KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2,
-                    flags: 0,
-                    args: [flags, 0, 0, 0],
-                    ..Default::default()
-                };
-                match self.fd.enable_cap(&cap) {
-                    Ok(()) => {
-                        self.manual_dirty_log_protect = Some(true);
-                        return true;
-                    }
-                    Err(e) => {
-                        warn!(
-                            "KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 unavailable ({e}); using legacy dirty log"
-                        );
-                    }
-                }
-            }
-        }
-        self.manual_dirty_log_protect = Some(false);
-        false
+        let enabled = self.supports_manual_dirty_log_protect()
+            && self.fd.enable_cap(&kvm_enable_cap {
+                cap: KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2,
+                args: [KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE | KVM_DIRTY_LOG_INITIALLY_SET, 0, 0, 0],
+                ..Default::default()
+            }).is_ok();
+        self.manual_dirty_log_protect = Some(enabled);
+        enabled
     }
 
     /// Toggle `KVM_MEM_LOG_DIRTY_PAGES` in place on every registered KVM memory

@@ -388,7 +388,7 @@ impl Vmm {
         from_standby: bool,
         kernel_ram: Option<RamLayout>,
     ) -> Result<CapturePoint, String> {
-        self.quiesce_capture(managed)?;
+        self.quiesce_capture(managed, from_standby)?;
         let inventory = self.mmio_device_manager.capture_inventory()?;
         let vcpu_states = self.save_vcpu_states().map_err(|e| e.to_string())?;
         if vcpu_states.iter().any(|v| v.runs_nested_guest()) {
@@ -525,9 +525,11 @@ impl Vmm {
         })))
     }
 
-    fn quiesce_capture(&mut self, managed: bool) -> Result<(), String> {
-        self.mmio_device_manager.quiesce_devices();
-        self.devices_quiesced = true;
+    fn quiesce_capture(&mut self, managed: bool, from_standby: bool) -> Result<(), String> {
+        if !from_standby {
+            self.mmio_device_manager.quiesce_devices();
+            self.devices_quiesced = true;
+        }
         self.mmio_device_manager.validate_standby_boundary()?;
         if managed {
             let preserve = self
@@ -723,7 +725,7 @@ impl Vmm {
             }
             self.capture_control.capture.as_mut().unwrap().phase = Phase::FailedHeld;
             let boundary = if backend == RamBackend::DisksOnly {
-                self.quiesce_capture(managed).map(|()| CapturePoint::DisksOnly)
+                self.quiesce_capture(managed, from_standby).map(|()| CapturePoint::DisksOnly)
             } else {
                 self.capture_boundary(token, managed, from_standby, kernel_ram)
             };

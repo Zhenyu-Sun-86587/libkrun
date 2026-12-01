@@ -229,7 +229,7 @@ impl Vmm {
         let standby_blocker = self.standby_profile(&inventory).err();
         let mut reply = serde_json::json!({"protocol":"CaptureControl/1","devices":inventory,"source_disposition":disposition,
             "last_session":last_session, "guest_gate":gate_phase, "measured_helper":measured,"standby_blocker":standby_blocker,
-            "stop_barrier":stop_supported,"separate_native_standby_scope":true});
+            "stop_barrier":stop_supported,"separate_native_standby_scope":true,"target_event_v1":true});
         if self.kernel_cow_ram
             && crate::kernel_cow::RamLayout::from_fixed_memory(&self.guest_memory).is_ok()
         {
@@ -408,5 +408,22 @@ impl Vmm {
                 "source_disposition":disposition,"mode": if self.capture_control.standby.as_ref().unwrap().managed {"managed"} else {"raw"}, "clone_ready":false
             })
         ))
+    }
+
+    pub fn standby_wake_event(
+        &mut self,
+        arguments: &str,
+    ) -> Result<(String, Option<std::sync::Arc<std::os::fd::OwnedFd>>), String> {
+        let response = self.standby_control("STANDBY_WAKE", arguments)?;
+        let standby = self.capture_control.standby.as_ref().unwrap();
+        if standby.disposition != Disposition::Waking {
+            return Ok((response, None));
+        }
+        let event = self.guest_gate.as_ref().unwrap().lock().unwrap()
+            .watch_source_release(standby.sequence, standby.nonce)?;
+        if event.is_none() {
+            return Ok((self.standby_control("STANDBY_WAKE", arguments)?, None));
+        }
+        Ok((response, event))
     }
 }
