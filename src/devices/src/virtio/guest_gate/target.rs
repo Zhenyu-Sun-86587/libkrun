@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::{GuestGate, Phase, Session};
+use super::{GuestGate, Phase, Session, trace_target_activation};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy)]
@@ -133,6 +133,7 @@ impl GuestGate {
                         phase: Phase::Applying,
                         error: 0,
                     });
+                    trace_target_activation("begin");
                     self.publish(if self.target_uplinks.is_some() { 9 } else { 6 });
                 }
             }
@@ -145,6 +146,7 @@ impl GuestGate {
                     match session.phase {
                         Phase::IdentityReady => {
                             session.phase = Phase::Activating;
+                            trace_target_activation("activate");
                             self.publish(7);
                         }
                         Phase::Activating | Phase::Released => (),

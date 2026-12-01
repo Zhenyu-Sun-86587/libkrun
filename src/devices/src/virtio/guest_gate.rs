@@ -19,6 +19,14 @@ const RESPONSE_BYTES: usize = 28;
 const STOP_BARRIER_FEATURE: u64 = 1;
 const PARK_STOP: u32 = 10;
 
+pub fn trace_target_activation(stage: &str) {
+    if std::env::var_os("LIBKRUN_TIMING").is_some() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_millis();
+        eprintln!("[vmm] target_activation {stage} unix_ms={now}");
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Preparing,
@@ -437,6 +445,7 @@ impl GuestGate {
         s.phase = next;
         s.error = error;
         if target_advanced && let Some(event) = &self.target_event {
+            trace_target_activation(next.wire());
             let _ = event.write(1);
         }
     }
@@ -481,6 +490,7 @@ impl VirtioDevice for GuestGate {
                 .as_ref()
                 .is_some_and(|s| s.phase == Phase::Applying)
             {
+                if index == 112 { trace_target_activation("guest_identity_read"); }
                 data.copy_from_slice(&self.identity_frame[index - 112..end - 112]);
             }
             return;
@@ -496,6 +506,10 @@ impl VirtioDevice for GuestGate {
             return;
         }
         if let Some(bytes) = self.command.get(index..end) {
+            if index == 8 && self.target_bound
+                && self.session.as_ref().is_some_and(|s| s.phase == Phase::Activating) {
+                trace_target_activation("guest_activate_read");
+            }
             data.copy_from_slice(bytes);
         }
     }
