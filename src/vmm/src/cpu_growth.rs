@@ -42,6 +42,7 @@ impl CpuGrowthTopology {
                 Some(CpuFeaturesTemplate::C3) => 1,
                 Some(CpuFeaturesTemplate::T2) => 2,
                 Some(CpuFeaturesTemplate::Portable) => 3,
+                Some(CpuFeaturesTemplate::AmdZen4Migration) => 4,
             },
         ]
     }
@@ -62,6 +63,7 @@ impl CpuGrowthTopology {
             1 => Some(CpuFeaturesTemplate::C3),
             2 => Some(CpuFeaturesTemplate::T2),
             3 => Some(CpuFeaturesTemplate::Portable),
+            4 => Some(CpuFeaturesTemplate::AmdZen4Migration),
             _ => return Err("unknown checkpoint CPU template".into()),
         };
         Ok(Self {
@@ -142,6 +144,7 @@ mod tests {
             Some(CpuFeaturesTemplate::C3),
             Some(CpuFeaturesTemplate::T2),
             Some(CpuFeaturesTemplate::Portable),
+            Some(CpuFeaturesTemplate::AmdZen4Migration),
         ] {
             let topology = CpuGrowthTopology {
                 capacity: 16,

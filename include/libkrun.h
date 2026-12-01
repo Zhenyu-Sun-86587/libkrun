@@ -94,12 +94,16 @@ int32_t krun_set_live_resize(uint32_t ctx_id, uint32_t flags);
 #define KRUN_CPU_TEMPLATE_PORTABLE 1
 /* Former name of KRUN_CPU_TEMPLATE_PORTABLE; the same profile. */
 #define KRUN_CPU_TEMPLATE_PORTABLE_V1 KRUN_CPU_TEMPLATE_PORTABLE
+/* AMD Zen 4 family 25/model 117/stepping 2, AVX-512 without PKU or CET. */
+#define KRUN_CPU_TEMPLATE_AMD_ZEN4_MIGRATION_V1 2
 
 /**
  * Selects a stable virtual CPU feature contract before the VM starts.
  *
- * This currently supports KRUN_CPU_TEMPLATE_PORTABLE on Linux/x86_64 Intel
- * hosts (-ENOTSUP elsewhere). The guest sees only features that add no XSAVE
+ * KRUN_CPU_TEMPLATE_PORTABLE is for Linux/x86_64 Intel hosts.
+ * KRUN_CPU_TEMPLATE_AMD_ZEN4_MIGRATION_V1 requires the measured AMD profile
+ * on Linux/x86_64. Unsupported hosts return -ENOTSUP.
+ * The Intel guest sees only features that add no XSAVE
  * state beyond x87/SSE/AVX and that are not specific to one Intel host
  * generation, so a live checkpoint can be restored on another Intel KVM host.
  * It includes SHA, ADX, RDSEED, CLFLUSHOPT, CLWB and RDPID when the host has
@@ -111,6 +115,9 @@ int32_t krun_set_live_resize(uint32_t ctx_id, uint32_t flags);
  * controls and other microcode- or kernel-dependent bits never refuse it.
  */
 int32_t krun_set_cpu_template(uint32_t ctx_id, uint32_t cpu_template);
+
+/* Returns the SHA-256 of the installed AMD migration CPUID on a stopped KVM vCPU. */
+int32_t krun_probe_amd_migration_cpu_v1(uint8_t output[32]);
 
 /**
  * The virtiofs tag used for the root filesystem. Can be used with krun_add_virtiofs*

@@ -3297,20 +3297,24 @@ pub extern "C" fn krun_set_cpu_template(ctx_id: u32, cpu_template: u32) -> i32 {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let template = match cpu_template {
         1 => vmm::vmm_config::machine_config::CpuFeaturesTemplate::Portable,
+        2 if !cfg!(feature = "tee") => vmm::vmm_config::machine_config::CpuFeaturesTemplate::AmdZen4Migration,
         _ => return -libc::EINVAL,
     };
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        // The portable profile is an Intel architectural contract. Applying its model
-        // and MSR expectations to AMD would make a checkpoint look portable
-        // when it is not; leave those VMs on libkrun's host CPU contract.
+        // Each template is coupled to its vendor's CPUID and saved MSR contract.
         let leaf = std::arch::x86_64::__cpuid(0);
         let mut vendor = [0_u8; 12];
         vendor[..4].copy_from_slice(&leaf.ebx.to_le_bytes());
         vendor[4..8].copy_from_slice(&leaf.edx.to_le_bytes());
         vendor[8..].copy_from_slice(&leaf.ecx.to_le_bytes());
-        if &vendor != b"GenuineIntel" {
+        let supported = match cpu_template {
+            1 => &vendor == b"GenuineIntel",
+            2 => &vendor == b"AuthenticAMD",
+            _ => false,
+        };
+        if !supported {
             return -libc::ENOTSUP;
         }
     }
@@ -3337,6 +3341,28 @@ pub extern "C" fn krun_set_cpu_template(ctx_id: u32, cpu_template: u32) -> i32 {
             KRUN_SUCCESS
         }
         Entry::Vacant(_) => -libc::ENOENT,
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+#[unsafe(no_mangle)]
+/// Reports the measured CPUID of a stopped AMD Zen 4 migration vCPU.
+///
+/// # Safety
+/// 'output' points to writable storage for 32 bytes.
+pub unsafe extern "C" fn krun_probe_amd_migration_cpu_v1(output: *mut [u8; 32]) -> i32 {
+    if output.is_null() {
+        return -libc::EINVAL;
+    }
+    match vmm::amd_migration_cpu::probe() {
+        Ok(digest) => {
+            unsafe { output.write(digest) };
+            0
+        }
+        Err(error) => {
+            log::debug!("AMD migration CPU probe: {error}");
+            -libc::ENOTSUP
+        }
     }
 }
 
@@ -7217,7 +7243,7 @@ mod test_cpu_template {
         let ctx = krun_create_ctx() as u32;
         let leaf = std::arch::x86_64::__cpuid(0);
         let intel = [leaf.ebx, leaf.edx, leaf.ecx] == [0x756e_6547, 0x4965_6e69, 0x6c65_746e];
-        assert_eq!(krun_set_cpu_template(ctx, 2), -libc::EINVAL);
+        assert_eq!(krun_set_cpu_template(ctx, 3), -libc::EINVAL);
         let result = krun_set_cpu_template(ctx, 1);
         let template = CTX_MAP.lock().unwrap()[&ctx].vmr.vm_config().cpu_template;
         if intel {

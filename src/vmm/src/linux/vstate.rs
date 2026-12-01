@@ -130,6 +130,9 @@ pub enum Error {
     #[cfg(target_arch = "x86_64")]
     /// A call to cpuid instruction failed.
     CpuId(cpuid::Error),
+    #[cfg(target_arch = "x86_64")]
+    /// The AMD migration CPU contract does not match the vCPU or saved state.
+    AmdMigrationCpu(String),
     /// Unable to create a KVM guest_memfd.
     CreateGuestMemfd(kvm_ioctls::Error),
     #[cfg(target_arch = "x86_64")]
@@ -369,6 +372,8 @@ impl Display for Error {
         match self {
             #[cfg(target_arch = "x86_64")]
             CpuId(e) => write!(f, "Cpuid error: {e:?}"),
+            #[cfg(target_arch = "x86_64")]
+            AmdMigrationCpu(error) => write!(f, "AMD migration CPU contract: {error}"),
             CreateGuestMemfd(e) => write!(f, "Unable to create KVM guest_memfd: {e:?}"),
             GuestMemoryMmap(e) => write!(f, "Guest memory error: {e:?}"),
             SharedMemoryGrowth(e) => write!(f, "Live memory map error: {e}"),
@@ -1650,6 +1655,11 @@ fn portable_msr_should_serialize(index: u32) -> bool {
     !matches!(index, 0x0d90 | 0x01d9..=0x01de)
 }
 
+#[cfg(target_arch = "x86_64")]
+fn amd_migration_inactive_msr(index: u32) -> bool {
+    matches!(index, 0x9e | 0x6a0..=0x6a8 | 0xda0)
+}
+
 #[allow(unused)]
 #[cfg(target_arch = "x86_64")]
 /// Structure holding VM kvm state.
@@ -2604,13 +2614,19 @@ impl Vcpu {
                     intel_portable::set_cpuid_entries(&mut self.cpuid, &cpuid_vm_spec)
                         .map_err(Error::CpuId)?
                 }
+                CpuFeaturesTemplate::AmdZen4Migration => {
+                    crate::amd_migration_cpu::apply(&mut self.cpuid, &cpuid_vm_spec)
+                        .map_err(Error::AmdMigrationCpu)?
+                }
             }
-            self.portable_cpu = template == CpuFeaturesTemplate::Portable;
+            self.portable_cpu = matches!(template, CpuFeaturesTemplate::Portable | CpuFeaturesTemplate::AmdZen4Migration);
         }
 
         self.fd
             .set_cpuid2(&self.cpuid)
             .map_err(Error::VcpuSetCpuid)?;
+        crate::amd_migration_cpu::read_contract(&self.fd, &self.cpuid)
+            .map_err(Error::AmdMigrationCpu)?;
 
         if kernel_boot {
             arch::x86_64::msr::setup_msrs(&self.fd).map_err(Error::MSRSConfiguration)?;
@@ -2622,6 +2638,11 @@ impl Vcpu {
             arch::x86_64::interrupts::set_lint(&self.fd).map_err(Error::LocalIntConfiguration)?;
         }
         Ok(())
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
+    pub(crate) fn amd_migration_cpuid(&self) -> Option<&CpuId> {
+        crate::amd_migration_cpu::marked(&self.cpuid).then_some(&self.cpuid)
     }
 
     /// Initialize a secondary CPU without rewriting the running guest's boot tables.
@@ -2789,13 +2810,13 @@ impl Vcpu {
          * meaningful. For SET_MSRS it will then contain good data.
          */
 
-        // Build the list of MSRs we want to save.
+        let amd_contract = crate::amd_migration_cpu::marked(&self.cpuid);
         let msr_indices = self
             .msr_list
             .as_slice()
             .iter()
             .copied()
-            .filter(|index| !self.portable_cpu || portable_msr_should_serialize(*index))
+            .filter(|&index| amd_contract || !self.portable_cpu || portable_msr_should_serialize(index))
             .collect::<Vec<_>>();
         let num_msrs = msr_indices.len();
         let mut msrs = Msrs::new(num_msrs).unwrap();
@@ -2833,7 +2854,7 @@ impl Vcpu {
             .fd
             .get_vcpu_events()
             .map_err(Error::VcpuGetVcpuEvents)?;
-        Ok(VcpuState {
+        let mut state = VcpuState {
             cpuid: self.cpuid.clone(),
             msrs,
             debug_regs,
@@ -2846,7 +2867,14 @@ impl Vcpu {
             xsave,
             tsc_migration,
             nested_state,
-        })
+        };
+        if amd_contract {
+            crate::amd_migration_cpu::read_contract(&self.fd, &self.cpuid)
+                .map_err(Error::AmdMigrationCpu)?;
+            state.validate_amd_migration_state().map_err(Error::AmdMigrationCpu)?;
+            state.msrs.retain(|msr| !amd_migration_inactive_msr(msr.index));
+        }
+        Ok(state)
     }
 
     /// The vCPU's nested virtualization state as KVM reports it, header
@@ -2895,6 +2923,11 @@ impl Vcpu {
          * SET_LAPIC must come before SET_MSRS, because the TSC deadline MSR
          * only restores successfully, when the LAPIC is correctly configured.
          */
+        let amd_contract = crate::amd_migration_cpu::marked(&state.cpuid);
+        if amd_contract {
+            state.validate_amd_migration_state().map_err(Error::AmdMigrationCpu)?;
+            state.msrs.retain(|msr| !amd_migration_inactive_msr(msr.index));
+        }
         state.omit_inactive_optional_msrs(&self.msr_list);
         // Guest clock conversion state was initialized against the source
         // virtual TSC rate. Program that same rate before restoring TSC/MSRs;
@@ -2905,6 +2938,11 @@ impl Vcpu {
         self.fd
             .set_cpuid2(&state.cpuid)
             .map_err(Error::VcpuSetCpuid)?;
+        if amd_contract {
+            crate::amd_migration_cpu::read_contract(&self.fd, &state.cpuid)
+                .map_err(Error::AmdMigrationCpu)?;
+            self.portable_cpu = true;
+        }
         // Future checkpoints must describe the profile now installed in KVM,
         // not the destination profile cached when this vCPU was constructed.
         self.cpuid = state.cpuid;
@@ -3673,12 +3711,16 @@ impl VcpuState {
     /// instruction faults. Microcode- and kernel-dependent bits are not
     /// compared (see `cpuid::compat::missing_features`).
     pub fn check_host_support(&self, supported: &CpuId) -> std::result::Result<(), String> {
+        if let Some(source) = crate::amd_migration_cpu::fingerprint(&self.cpuid) {
+            self.validate_amd_migration_state()?;
+            let target = crate::amd_migration_cpu::target_cpuid(supported)?;
+            if crate::amd_migration_cpu::fingerprint(&target) != Some(source) {
+                return Err("target KVM has a different AMD Zen 4 migration CPUID contract".into());
+            }
+            return Ok(());
+        }
         let missing = compat::missing_features(&self.cpuid, supported);
-        let xcr0 = self.xcrs.xcrs[..(self.xcrs.nr_xcrs as usize).min(self.xcrs.xcrs.len())]
-            .iter()
-            .find(|xcr| xcr.xcr == 0)
-            .map_or(0, |xcr| xcr.value);
-        let missing_state = compat::missing_xcr0(xcr0, supported);
+        let missing_state = compat::missing_xcr0(self.xcr0(), supported);
         if missing.is_empty() && missing_state == 0 {
             return Ok(());
         }
@@ -3692,6 +3734,30 @@ impl VcpuState {
             "this host's CPU lacks features the checkpoint's guest was given: {}; restore it on a host that has them",
             lacking.join(", ")
         ))
+    }
+
+    fn xcr0(&self) -> u64 {
+        self.xcrs.xcrs[..(self.xcrs.nr_xcrs as usize).min(self.xcrs.xcrs.len())]
+            .iter()
+            .find(|xcr| xcr.xcr == 0)
+            .map_or(0, |xcr| xcr.value)
+    }
+
+    fn validate_amd_migration_state(&self) -> std::result::Result<(), String> {
+        let xcr0 = self.xcr0();
+        let xstate = u64::from(self.xsave.region[128]) | (u64::from(self.xsave.region[129]) << 32);
+        if xcr0 & !0xe7 != 0 || xstate & !xcr0 != 0
+            || self.xsave.region[130] != 0 || self.xsave.region[131] != 0
+            || self.vcpu_events.smi.smm != 0 || self.vcpu_events.smi.pending != 0
+            || self.vcpu_events.smi.latched_init != 0 || self.nested_state.is_some()
+            || self.tsc_migration.is_none()
+            || self.msrs.as_slice().iter().any(|msr| {
+                amd_migration_inactive_msr(msr.index) && msr.data != if msr.index == 0x9e { 0x30000 } else { 0 }
+            })
+        {
+            return Err("captured XCR0, XSAVE, XSS, MSR, SMM or clock state exceeds the AMD Zen 4 CPU contract".into());
+        }
+        Ok(())
     }
 
     /// Serialize the full vCPU register state to a self-describing byte blob.

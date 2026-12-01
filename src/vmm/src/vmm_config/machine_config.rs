@@ -76,6 +76,8 @@ impl fmt::Display for VmConfig {
 /// to EC2 instances.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CpuFeaturesTemplate {
+    /// AMD Zen 4 family 25/model 117/stepping 2 migration profile.
+    AmdZen4Migration,
     /// C3 Template.
     C3,
     /// libkrun's one portable Intel profile for live checkpoints that move
@@ -88,6 +90,7 @@ pub enum CpuFeaturesTemplate {
 impl fmt::Display for CpuFeaturesTemplate {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            CpuFeaturesTemplate::AmdZen4Migration => write!(f, "AmdZen4Migration"),
             CpuFeaturesTemplate::C3 => write!(f, "C3"),
             CpuFeaturesTemplate::Portable => write!(f, "Portable"),
             CpuFeaturesTemplate::T2 => write!(f, "T2"),

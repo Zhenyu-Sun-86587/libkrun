@@ -18,6 +18,8 @@ extern crate log;
 pub mod arm_board;
 pub mod builder;
 /// Checkpointed CPU discovery policy and live creation bookkeeping.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod amd_migration_cpu;
 pub mod cpu_growth;
 mod host_network;
 #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
@@ -561,7 +563,7 @@ pub struct Vmm {
     mac_cpu_error: Option<String>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
     prototype_cpu_topology: Option<vstate::VcpuConfig>,
-    /// CPUID of the vCPUs a checkpoint restored, which CPUs added later copy.
+    /// Checkpoint or explicitly selected migration CPUID that added CPUs inherit.
     #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
     restored_cpuid: Option<kvm_bindings::CpuId>,
     /// KVM arm64 creates every possible vCPU before the vGIC exists. Slots
@@ -1507,6 +1509,10 @@ impl Vmm {
         }
 
         let vcpu_count = vcpus.len();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+        if let Some(cpuid) = vcpus.first().and_then(Vcpu::amd_migration_cpuid) {
+            self.restored_cpuid = Some(cpuid.clone());
+        }
 
         Vcpu::register_kick_signal_handler();
 
