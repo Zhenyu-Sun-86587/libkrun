@@ -645,6 +645,41 @@ enum BootMemory {
     KernelCowTarget,
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk", not(feature = "tee")))]
+pub struct IncomingKvm {
+    pub memory: GuestMemoryMmap,
+    vm: Vm,
+    irq: KvmIoapic,
+    vcpus: Vec<kvm_ioctls::VcpuFd>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk", not(feature = "tee")))]
+impl IncomingKvm {
+    pub fn prepare(memory: GuestMemoryMmap, cpus: u8) -> Result<Self, StartMicrovmError> {
+        let vm = setup_vm(&memory, false)?;
+        let irq = KvmIoapic::new(vm.fd()).map_err(StartMicrovmError::CreateKvmIrqChip)?;
+        let vcpus = (0..u64::from(cpus)).map(|id| vm.fd().create_vcpu(id).map_err(crate::vstate::Error::VcpuFd))
+            .collect::<Result<_, _>>().map_err(|error| StartMicrovmError::Internal(Error::Vcpu(error)))?;
+        Ok(Self { memory, vm, irq, vcpus })
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk", not(feature = "tee")))]
+pub fn build_incoming_migration(
+    vm_resources: &VmResources,
+    event_manager: &mut EventManager,
+    shutdown: Option<EventFd>,
+    sender: Sender<WorkerMessage>,
+    restore: RestoreCtx,
+    incoming: IncomingKvm,
+) -> Result<Arc<Mutex<Vmm>>, StartMicrovmError> {
+    if vm_resources.guest_target.is_none() || vm_resources.split_irqchip
+        || usize::from(vm_resources.vcpu_config().vcpu_count) != incoming.vcpus.len() {
+        return Err(StartMicrovmError::GuestMemoryMmap("incoming VM resources differ from preparation".into()));
+    }
+    build_microvm_with_memory(vm_resources, event_manager, shutdown, sender, Some(restore), BootMemory::Native, Some(incoming))
+}
+
 pub fn build_microvm(
     vm_resources: &super::resources::VmResources,
     event_manager: &mut EventManager,
@@ -659,6 +694,8 @@ pub fn build_microvm(
         _sender,
         restore,
         BootMemory::Native,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk", not(feature = "tee")))]
+        None,
     )
 }
 
@@ -678,6 +715,8 @@ pub fn build_kernel_cow_source(
         sender,
         None,
         BootMemory::KernelCowSource(kernel),
+        #[cfg(feature = "blk")]
+        None,
     )
 }
 
@@ -710,6 +749,8 @@ pub fn build_kernel_cow_target(
         sender,
         Some(restore),
         BootMemory::KernelCowTarget,
+        #[cfg(feature = "blk")]
+        None,
     )
 }
 
@@ -720,6 +761,8 @@ fn build_microvm_with_memory(
     _sender: Sender<WorkerMessage>,
     restore: Option<RestoreCtx>,
     memory_profile: BootMemory,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk", not(feature = "tee")))]
+    incoming: Option<IncomingKvm>,
 ) -> std::result::Result<Arc<Mutex<Vmm>>, StartMicrovmError> {
     let t_vmm = std::time::Instant::now();
     let vmm_timing_on = std::env::var("LIBKRUN_TIMING").is_ok();
@@ -1108,7 +1151,21 @@ fn build_microvm_with_memory(
         kernel_cmdline.insert_str(cmdline).unwrap();
     }
 
-    #[cfg(all(not(feature = "tee"), not(target_os = "windows")))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk", not(feature = "tee")))]
+    #[allow(unused_mut)]
+    let (mut vm, incoming_irq, mut incoming_vcpus) = match incoming {
+        Some(prepared) => {
+            use vm_memory::GuestMemoryRegion;
+            if prepared.memory.iter().map(|region| (region.as_ptr(), region.len()))
+                .ne(guest_memory.iter().map(|region| (region.as_ptr(), region.len()))) {
+                return Err(StartMicrovmError::GuestMemoryMmap("incoming KVM memslots no longer match the verified memory".into()));
+            }
+            (prepared.vm, Some(prepared.irq), Some(prepared.vcpus.into_iter()))
+        }
+        None => (setup_vm(&guest_memory, vm_resources.nested_enabled)?, None, None),
+    };
+    #[cfg(all(not(feature = "tee"), not(target_os = "windows"),
+        not(all(target_os = "linux", target_arch = "x86_64", feature = "blk"))))]
     #[allow(unused_mut)]
     let mut vm = setup_vm(&guest_memory, vm_resources.nested_enabled)?;
     // Intel GPU memory mapped into the guest keeps the cache type the host
@@ -1352,7 +1409,13 @@ fn build_microvm_with_memory(
     // while on aarch64 we need to do it the other way around.
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     {
-        let ioapic: Box<dyn IrqChipT> = if vm_resources.split_irqchip {
+        #[cfg(all(feature = "blk", not(feature = "tee")))]
+        let early_irq = incoming_irq.map(|irq| Box::new(irq) as Box<dyn IrqChipT>);
+        #[cfg(not(all(feature = "blk", not(feature = "tee"))))]
+        let early_irq: Option<Box<dyn IrqChipT>> = None;
+        let ioapic: Box<dyn IrqChipT> = if let Some(irq) = early_irq {
+            irq
+        } else if vm_resources.split_irqchip {
             Box::new(
                 IoApic::new(vm.fd(), _sender.clone())
                     .map_err(StartMicrovmError::CreateKvmIrqChip)?,
@@ -1391,6 +1454,8 @@ fn build_microvm_with_memory(
             &exit_evt,
             kernel_boot,
             payload_config.pvh,
+            #[cfg(all(feature = "blk", not(feature = "tee")))]
+            incoming_vcpus.as_mut(),
             #[cfg(feature = "tee")]
             _sender,
         )
@@ -3885,13 +3950,25 @@ fn create_vcpus_x86_64(
     exit_evt: &EventFd,
     kernel_boot: bool,
     pvh: bool,
+    #[cfg(all(feature = "blk", not(feature = "tee")))]
+    mut incoming: Option<&mut std::vec::IntoIter<kvm_ioctls::VcpuFd>>,
     #[cfg(feature = "tee")] pm_sender: Sender<WorkerMessage>,
 ) -> super::Result<Vec<Vcpu>> {
     let mut vcpus = Vec::with_capacity(created_count as usize);
     for cpu_index in 0..created_count {
-        let mut vcpu = Vcpu::new_x86_64(
+        #[cfg(all(feature = "blk", not(feature = "tee")))]
+        let prepared = incoming.as_mut().map(|vcpus| vcpus.next().ok_or(Error::Vcpu(crate::vstate::Error::VcpuFd(
+            kvm_ioctls::Error::new(libc::EINVAL),
+        )))).transpose()?;
+        #[cfg(not(all(feature = "blk", not(feature = "tee"))))]
+        let prepared = None;
+        let fd = match prepared {
+            Some(fd) => fd,
+            None => vm.fd().create_vcpu(u64::from(cpu_index)).map_err(crate::vstate::Error::VcpuFd).map_err(Error::Vcpu)?,
+        };
+        let mut vcpu = Vcpu::from_x86_64_fd(
             cpu_index,
-            vm.fd(),
+            fd,
             vm.supported_cpuid().clone(),
             vm.supported_msrs().clone(),
             io_bus.clone(),
@@ -5052,6 +5129,29 @@ pub mod tests {
     }
 
     #[test]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "blk", not(feature = "tee")))]
+    fn incoming_kvm_maps_bytes_written_after_memslot_registration() {
+        use std::os::unix::fs::FileExt;
+        use vm_memory::Bytes;
+
+        let writer = tempfile::NamedTempFile::new().unwrap();
+        let memory = writer.as_file();
+        memory.set_len(2 << 20).unwrap();
+        let fd = File::open(writer.path()).unwrap();
+        let layout = [crate::snapshot::MemoryRegionDesc { gpa: 0, len: 2 << 20 }];
+        let generation = crate::layered_restore::Generation::from_immutable_file(&layout, &fd).unwrap();
+        let target = IncomingKvm::prepare(generation.restore_dense().unwrap(), 2).unwrap();
+        let mut before = [0xff; 4];
+        target.memory.read_slice(&mut before, GuestAddress(1 << 20)).unwrap();
+        assert_eq!(before, [0; 4]);
+        memory.write_all_at(&[1, 2, 3, 4], 1 << 20).unwrap();
+        let mut after = [0; 4];
+        target.memory.read_slice(&mut after, GuestAddress(1 << 20)).unwrap();
+        assert_eq!(after, [1, 2, 3, 4]);
+        assert_eq!(target.vcpus.len(), 2);
+    }
+
+    #[test]
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     fn test_create_vcpus_x86_64() {
         let vcpu_count = 2;
@@ -5081,6 +5181,8 @@ pub mod tests {
             &EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
             true,
             false,
+            #[cfg(all(feature = "blk", not(feature = "tee")))]
+            None,
         )
         .unwrap();
         assert_eq!(vcpu_vec.len(), vcpu_count as usize);

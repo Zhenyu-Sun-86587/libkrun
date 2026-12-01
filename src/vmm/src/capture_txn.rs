@@ -239,6 +239,8 @@ impl Vmm {
             reply["credential_relay_fork"] = true.into();
         }
         reply["ram_precopy_dirty_epoch_v1"] = serde_json::json!(self.dirty_epoch_coverage());
+        reply["ram_regions"] = serde_json::json!(self.guest_ram_regions().into_iter()
+            .map(|(gpa, _, length)| serde_json::json!({"gpa":gpa,"length":length})).collect::<Vec<_>>());
         Ok(format!("OK {reply}\n"))
     }
 

@@ -811,6 +811,7 @@ impl Image {
         Ok(holes)
     }
 
+    #[cfg(test)]
     fn restore(&self) -> io::Result<Instance> {
         self.restore_with(false)
     }

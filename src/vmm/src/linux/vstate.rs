@@ -2427,6 +2427,21 @@ impl Vcpu {
         #[cfg(feature = "tee")] pm_sender: Sender<WorkerMessage>,
     ) -> Result<Self> {
         let kvm_vcpu = vm_fd.create_vcpu(id as u64).map_err(Error::VcpuFd)?;
+        Self::from_x86_64_fd(id, kvm_vcpu, cpuid, msr_list, io_bus, exit_evt,
+            #[cfg(feature = "tee")]
+            pm_sender)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn from_x86_64_fd(
+        id: u8,
+        kvm_vcpu: VcpuFd,
+        cpuid: CpuId,
+        msr_list: MsrList,
+        io_bus: devices::Bus,
+        exit_evt: EventFd,
+        #[cfg(feature = "tee")] pm_sender: Sender<WorkerMessage>,
+    ) -> Result<Self> {
         let (event_sender, event_receiver) = unbounded();
         let (response_sender, response_receiver) = unbounded();
 

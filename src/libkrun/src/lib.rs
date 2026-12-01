@@ -232,6 +232,8 @@ struct ContextConfig {
         not(feature = "tee")
     ))]
     worker_statepoint: Option<worker_pivot::PreparedStatePoint>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk", not(feature = "tee")))]
+    worker_incoming: Option<worker_pivot::IncomingStatePoint>,
     #[cfg(all(
         target_os = "linux",
         target_arch = "x86_64",
@@ -6685,6 +6687,10 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
     {
         let durable = ctx_cfg.worker_statepoint.is_some();
         let kernel_cow = ctx_cfg.worker_kernel_cow.is_some();
+        if ctx_cfg.worker_incoming.is_some() && (!durable || !parked_target || kernel_cow) {
+            set_last_error("incoming KVM requires a verified parked StatePoint");
+            return -libc::EINVAL;
+        }
         if let Err(error) = worker_kernel_cow::validate(&ctx_cfg, parked_target) {
             set_last_error(error);
             return -libc::EINVAL;
@@ -6962,7 +6968,11 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
                                 &state,
                                 Some(&prepared.lease_id),
                             )?;
-                        layered_restore_state(prepared.generation, prepared.checkpoint, true)
+                        if let Some(incoming) = &ctx_cfg.worker_incoming {
+                            incoming.restore(prepared)
+                        } else {
+                            layered_restore_state(prepared.generation, prepared.checkpoint, true)
+                        }
                     })() {
                         Ok(restore) => Some(restore),
                         Err(error) => {
@@ -7009,13 +7019,15 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
             ram,
             checkpoint,
         ),
-        None => vmm::builder::build_microvm(
-            &ctx_cfg.vmr,
-            &mut event_manager,
-            ctx_cfg.shutdown_efd,
-            sender,
-            restore_ctx,
-        ),
+        None => match (ctx_cfg.worker_incoming.take(), restore_ctx) {
+            (Some(incoming), Some(restore)) => vmm::builder::build_incoming_migration(
+                &ctx_cfg.vmr, &mut event_manager, ctx_cfg.shutdown_efd, sender, restore, incoming.vm,
+            ),
+            (Some(_), None) => unreachable!("validated incoming StatePoint"),
+            (None, restore) => vmm::builder::build_microvm(
+                &ctx_cfg.vmr, &mut event_manager, ctx_cfg.shutdown_efd, sender, restore,
+            ),
+        },
     };
     #[cfg(not(all(
         target_os = "linux",

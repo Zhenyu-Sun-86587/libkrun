@@ -63,9 +63,79 @@ struct StatePointRegion {
 pub(super) struct PreparedStatePoint {
     pub checkpoint: Vec<u8>,
     pub generation: vmm::layered_restore::Generation,
+    ram_identity: (u64, u64),
     pub source_operation_id: String,
     pub lease_id: String,
     pub disk_identities: BTreeMap<String, String>,
+}
+
+pub(super) struct IncomingStatePoint {
+    pub vm: vmm::builder::IncomingKvm,
+    identity: (u64, u64),
+    regions: Vec<vmm::snapshot::MemoryRegionDesc>,
+}
+
+fn ram_identity(file: &File) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+impl IncomingStatePoint {
+    pub(super) fn restore(&self, point: PreparedStatePoint) -> Result<vmm::builder::RestoreCtx, String> {
+        if self.identity != point.ram_identity || self.regions != point.generation.memory_regions() {
+            return Err("verified StatePoint differs from the prepared KVM memory".into());
+        }
+        Ok(vmm::builder::RestoreCtx {
+            guest_memory: self.vm.memory.clone(),
+            fork_backed_regions: vec![true; self.regions.len()],
+            checkpoint: point.checkpoint,
+            demand_pager: None,
+            layered_ram: Some(point.generation),
+            cow_backing: Vec::new(),
+            portable_clock: true,
+        })
+    }
+}
+
+/// Prepare KVM and its memory in the already scoped, unprivileged target process.
+///
+/// # Safety
+/// The layout bytes and read-only RAM fd must be valid for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn krun_prepare_worker_migration_v1(
+    ctx: u32, cpus: u8, fd: i32, layout: *const u8, length: usize,
+) -> i32 {
+    use std::os::fd::BorrowedFd;
+    if layout.is_null() || length == 0 || length > 4096 || cpus == 0 || fd < 0 {
+        return -libc::EINVAL;
+    }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || flags & libc::O_ACCMODE != libc::O_RDONLY {
+        return -libc::EINVAL;
+    }
+    let prepare = || -> Result<IncomingStatePoint, String> {
+        let raw = unsafe { std::slice::from_raw_parts(layout, length) };
+        let regions: Vec<StatePointRegion> = serde_json::from_slice(raw).map_err(|error| error.to_string())?;
+        let regions: Vec<_> = regions.into_iter().map(|region| vmm::snapshot::MemoryRegionDesc {
+            gpa: region.gpa, len: region.length,
+        }).collect();
+        let file = File::from(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|e| e.to_string())?);
+        let identity = ram_identity(&file).map_err(|e| e.to_string())?;
+        let generation = vmm::layered_restore::Generation::from_immutable_file(&regions, &file).map_err(|e| e.to_string())?;
+        let memory = generation.restore_dense().map_err(|e| e.to_string())?;
+        let vm = vmm::builder::IncomingKvm::prepare(memory, cpus).map_err(|e| format!("{e:?}"))?;
+        Ok(IncomingStatePoint { vm, identity, regions })
+    };
+    let mut contexts = super::CTX_MAP.lock().unwrap();
+    let Some(context) = contexts.get_mut(&ctx) else { return -libc::ENOENT };
+    if context.worker_incoming.is_some() {
+        return -libc::EBUSY;
+    }
+    match prepare() {
+        Ok(prepared) => { context.worker_incoming = Some(prepared); 0 }
+        Err(error) => { super::set_last_error(error); -libc::EINVAL }
+    }
 }
 
 impl PreparedStatePoint {
@@ -299,11 +369,10 @@ impl Config {
                 len: region.length,
             })
             .collect();
-        let generation = vmm::layered_restore::Generation::from_verified_statepoint_file(
-            &regions,
-            &File::from(ram),
-        )
-        .map_err(|error| error.to_string())?;
+        let ram = File::from(ram);
+        let ram_identity = ram_identity(&ram).map_err(|error| error.to_string())?;
+        let generation = vmm::layered_restore::Generation::from_verified_statepoint_file(&regions, &ram)
+            .map_err(|error| error.to_string())?;
         let disk_identities = serde_json::from_value(reply.result["disk_identities"].clone())
             .map_err(|error| error.to_string())?;
         let confirmed = self
@@ -328,6 +397,7 @@ impl Config {
         Ok(PreparedStatePoint {
             checkpoint: bytes,
             generation,
+            ram_identity,
             source_operation_id,
             lease_id: scope.lease_id.clone(),
             disk_identities,
