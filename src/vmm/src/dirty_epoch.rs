@@ -37,6 +37,7 @@ use crate::{GuestMemoryMmap, Vm, Vmm, VmmRunState};
 
 pub const PAGE_SIZE: usize = 4096;
 pub const CHUNK_SIZE: usize = 1024 * 1024;
+const WORDS_PER_CHUNK: usize = CHUNK_SIZE / (64 * PAGE_SIZE);
 
 /// Description of one contiguous guest RAM region in flattened `memory.bin` order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -103,7 +104,7 @@ pub struct FrozenDirtyDelta {
     pub userspace_dirty_pages: u64,
     pub combined_dirty_pages: u64,
     pub repeated_dirty_pages: u64,
-    pub dirty_chunks: Vec<usize>,
+    pub page_ranges: Vec<[u64; 2]>,
     pub harvest_us: u64,
 }
 
@@ -141,14 +142,13 @@ pub(crate) struct DirtyEpochSession {
     /// Per-region bitmask of 4 KiB pages whose KVM write-protection has been
     /// armed via `KVM_CLEAR_DIRTY_LOG`.
     /// Pages with bit=0 still have `KVM_DIRTY_LOG_INITIALLY_SET` pending and
-    /// their chunks remain marked in `pending_chunks`.
+    /// their pages remain pending.
     armed_pages: Vec<Vec<u64>>,
     /// Per-chunk flag indicating KVM write-protection is armed for all pages
     /// covered by this 1 MiB chunk.
     armed_chunks: Vec<bool>,
-    /// 1 MiB flattened chunks that must still be transferred (either baseline
-    /// or dirtied since last sent).
-    pending_chunks: Vec<bool>,
+    /// Flattened 4 KiB pages whose baseline or latest write has not been sent.
+    pending_pages: Vec<u64>,
     /// Monotonic cursor for the initial full-RAM baseline sweep so hot
     /// low-memory pages cannot starve unvisited high-memory baseline chunks.
     baseline_cursor: usize,
@@ -234,7 +234,7 @@ impl DirtyEpochSession {
                 seen.resize(kvm_bm.len(), 0);
             }
 
-            let mut combined = Vec::with_capacity(kvm_bm.len());
+            let first_page = layout.flat_offset as usize / PAGE_SIZE;
             for (word_idx, (&k, &u)) in kvm_bm.iter().zip(us_bm.iter()).enumerate() {
                 let c = k | u;
                 kvm_dirty_pages += k.count_ones() as u64;
@@ -242,10 +242,14 @@ impl DirtyEpochSession {
                 combined_dirty_pages += c.count_ones() as u64;
                 repeated_dirty_pages += (c & seen[word_idx]).count_ones() as u64;
                 seen[word_idx] |= c;
-                combined.push(c);
+                let page = first_page + 64 * word_idx;
+                let shift = page % 64;
+                self.pending_pages[page / 64] |= c << shift;
+                if shift != 0 && c >> (64 - shift) != 0 {
+                    self.pending_pages[page / 64 + 1] |= c >> (64 - shift);
+                }
             }
 
-            mark_dirty_chunks_for_bitmap(layout, &combined, &mut self.pending_chunks);
         }
 
         Ok(HarvestCounts {
@@ -371,32 +375,14 @@ impl DirtyEpochSession {
         let mut read_us = 0;
         if taint.is_none() {
             let read_started = Instant::now();
-            dirty_chunks_this_round = self.pending_chunks
-                .iter()
-                .filter(|&&p| p)
-                .count();
-
             let mut scratch = vec![0u8; CHUNK_SIZE];
             let byte_limit = max_bytes.unwrap_or(usize::MAX);
-
-            let baseline_cursor = self.baseline_cursor;
-            let pending_indices: Vec<usize> = {
-                let pending = &self.pending_chunks;
-                let mut order = Vec::with_capacity(dirty_chunks_this_round);
-                // Visit unvisited baseline chunks [baseline_cursor..total_chunks) first
-                // so repeatedly dirtied low-memory chunks never starve initial sweep.
-                for i in baseline_cursor..total_chunks {
-                    if pending[i] {
-                        order.push(i);
-                    }
-                }
-                for i in 0..baseline_cursor.min(total_chunks) {
-                    if pending[i] {
-                        order.push(i);
-                    }
-                }
-                order
-            };
+            // Finish the baseline before revisiting hot low addresses.
+            let cursor = self.baseline_cursor;
+            let pending_indices: Vec<_> = (cursor..total_chunks).chain(0..cursor)
+                .filter(|&i| self.pending_pages.chunks(WORDS_PER_CHUNK).nth(i).unwrap().iter().any(|&w| w != 0))
+                .collect();
+            dirty_chunks_this_round = pending_indices.len();
 
             let mut cursor_pos = 0usize;
             let mut extents = SparseExtents::new();
@@ -448,7 +434,7 @@ impl DirtyEpochSession {
                     } else {
                         zero_chunks.push(chunk_idx);
                     }
-                    self.pending_chunks[chunk_idx] = false;
+                    self.pending_pages.chunks_mut(WORDS_PER_CHUNK).nth(chunk_idx).unwrap().fill(0);
                     self.baseline_cursor = self.baseline_cursor.max(chunk_idx + 1);
                 }
                 if hit_limit {
@@ -468,7 +454,7 @@ impl DirtyEpochSession {
             total_chunks
         } else {
             self.epoch = round;
-            self.pending_chunks.iter().filter(|&&p| p).count()
+            self.pending_pages.chunks(WORDS_PER_CHUNK).filter(|words| words.iter().any(|&w| w != 0)).count()
         };
         let header = format!(
             "OK {}\n",
@@ -530,39 +516,7 @@ fn is_all_zero(buf: &[u8]) -> bool {
         && suffix.iter().all(|&b| b == 0)
 }
 
-fn mark_dirty_chunks_for_bitmap(
-    region: &DirtyRegionLayout,
-    bitmap: &[u64],
-    pending_chunks: &mut [bool],
-) -> usize {
-    let mut marked_chunks = 0usize;
-    let total_pages = (region.length as usize) / PAGE_SIZE;
-    for (word_idx, &word) in bitmap.iter().enumerate() {
-        let mut w = word;
-        while w != 0 {
-            let bit = w.trailing_zeros() as usize;
-            let page_idx = word_idx * 64 + bit;
-            if page_idx < total_pages {
-                let byte_start = region.flat_offset + (page_idx as u64) * (PAGE_SIZE as u64);
-                let byte_end = byte_start + (PAGE_SIZE as u64);
-                let start_chunk = (byte_start / (CHUNK_SIZE as u64)) as usize;
-                let end_chunk = ((byte_end - 1) / (CHUNK_SIZE as u64)) as usize;
-                for chunk in pending_chunks
-                    .iter_mut()
-                    .take(end_chunk + 1)
-                    .skip(start_chunk)
-                {
-                    if !*chunk {
-                        *chunk = true;
-                        marked_chunks += 1;
-                    }
-                }
-            }
-            w &= w - 1;
-        }
-    }
-    marked_chunks
-}
+
 
 /// Read one flattened chunk into `out` and return `Ok(true)` if any byte is
 /// non-zero, or `Ok(false)` if the entire chunk is zero.
@@ -907,7 +861,7 @@ impl Vmm {
             seen_dirty_pages,
             armed_pages,
             armed_chunks: vec![false; total_chunks],
-            pending_chunks: vec![true; total_chunks],
+            pending_pages: vec![u64::MAX; (total_ram_bytes as usize / PAGE_SIZE).div_ceil(64)],
             baseline_cursor: 0,
         });
 
@@ -944,7 +898,7 @@ impl Vmm {
             userspace_dirty_pages: 0,
             combined_dirty_pages: 0,
             repeated_dirty_pages: 0,
-            dirty_chunks: Vec::new(),
+            page_ranges: vec![[0, session.total_ram_bytes]],
             harvest_us: 0,
         };
         let harvest = (|| {
@@ -966,25 +920,35 @@ impl Vmm {
             if let Some(reason) = self.check_session_taint(session) {
                 return Err(reason);
             }
-            let dirty: Vec<_> = session.pending_chunks.iter().enumerate()
-                .filter_map(|(i, &pending)| pending.then_some(i))
-                .collect();
-            if dirty.len() > 4096 {
-                return Err("final dirty chunk count exceeds control header limit".into());
-            }
-            Ok(dirty)
-        })();
-        match harvest {
-            Ok(dirty) => {
-                result.dirty_chunks = dirty;
-                result.coverage_verified = true;
-            }
-            Err(reason) => {
-                result.taint_reason = Some(reason);
-                if result.total_chunks <= 4096 {
-                    result.dirty_chunks.extend(0..result.total_chunks);
+            let pages = session.total_ram_bytes / PAGE_SIZE as u64;
+            let mut spans: Vec<[u64; 2]> = Vec::new();
+            for (word, &bits) in session.pending_pages.iter().enumerate() {
+                let mut bits = bits;
+                while bits != 0 {
+                    let start = bits.trailing_zeros();
+                    let count = (bits >> start).trailing_ones();
+                    let first_page = word as u64 * 64 + start as u64;
+                    if first_page >= pages { break }
+                    let offset = first_page * PAGE_SIZE as u64;
+                    let length = (count as u64).min(pages - first_page) * PAGE_SIZE as u64;
+                    match spans.last_mut() {
+                        Some([last, len]) if *last + *len == offset => *len += length,
+                        _ => spans.push([offset, length]),
+                    }
+                    if spans.len() > 4096 {
+                        return Err("final page ranges exceed control header limit".into());
+                    }
+                    bits &= !(u64::MAX >> (64 - count) << start);
                 }
             }
+            Ok(spans)
+        })();
+        match harvest {
+            Ok(spans) => {
+                result.page_ranges = spans;
+                result.coverage_verified = true;
+            }
+            Err(reason) => result.taint_reason = Some(reason),
         }
         self.abort_dirty_epoch();
         Some(result)
@@ -1260,9 +1224,9 @@ mod tests {
             });
             flat += r.length;
         }
-        for &chunk_idx in &delta.dirty_chunks {
-            let start = chunk_idx * CHUNK_SIZE;
-            let end = (start + CHUNK_SIZE).min(shadow.len());
+        for &[offset, length] in &delta.page_ranges {
+            let start = offset as usize;
+            let end = (offset + length) as usize;
             read_flat_chunk_nonzero(&vmm.guest_memory, &regions, start as u64, &mut shadow[start..end],
                 &mut SparseExtents::new(), &mut RoundSpans::default())
                 .unwrap();
@@ -1362,7 +1326,7 @@ mod tests {
         assert!(final_delta.manual_protect);
         assert_eq!(final_delta.kvm_dirty_pages, 2);
         assert_eq!(final_delta.repeated_dirty_pages, 1);
-        assert_eq!(final_delta.dirty_chunks, vec![0]);
+        assert_eq!(final_delta.page_ranges, [[0x4000, 4096], [0x7000, 4096]]);
         assert!(!vmm.vm.dirty_logging_enabled());
 
         apply_frozen_delta_to_shadow(&vmm, &mut shadow, &final_delta);
@@ -1445,7 +1409,7 @@ mod tests {
         vmm.devices_quiesced = true;
         let final_delta = vmm.finish_frozen_dirty_epoch().expect("frozen delta");
         assert!(final_delta.coverage_verified);
-        assert_eq!(final_delta.dirty_chunks, vec![0, 2, 3]);
+        assert_eq!(final_delta.page_ranges, [[0x4000, 4096], [2 << 20, 2 << 20]]);
         apply_frozen_delta_to_shadow(&vmm, &mut shadow, &final_delta);
         assert_eq!(shadow, snapshot_full_ram(&vmm));
         assert_eq!(shadow[0x4000], 0xAA);
@@ -1576,7 +1540,7 @@ mod tests {
         assert!(final_delta.coverage_verified);
         assert_eq!(final_delta.userspace_dirty_pages, 1);
         assert_eq!(final_delta.repeated_dirty_pages, 1);
-        assert_eq!(final_delta.dirty_chunks, vec![1]);
+        assert_eq!(final_delta.page_ranges, [[1 << 20, 4096]]);
 
         apply_frozen_delta_to_shadow(&vmm, &mut shadow, &final_delta);
         assert_eq!(shadow, snapshot_full_ram(&vmm));
@@ -1614,7 +1578,7 @@ mod tests {
         assert!(m2["taint_reason"].as_str().unwrap().contains("untracked"));
         assert!(!vmm.vm.dirty_logging_enabled());
 
-        // 3) Untracked mutation before freeze causes coverage_verified=false + full dirty_chunks.
+        // 3) Untracked mutation before freeze causes coverage_verified=false + a full-memory span.
         vmm.start_dirty_epoch(12, token).unwrap();
         let _ = vmm.read_live_dirty_epoch_round(12, token, 1, None).unwrap();
         devices::virtio::record_untracked_memory_mutation();
@@ -1623,7 +1587,7 @@ mod tests {
         let final_delta = vmm.finish_frozen_dirty_epoch().expect("frozen delta");
         assert!(!final_delta.coverage_verified);
         assert!(final_delta.taint_reason.is_some());
-        assert_eq!(final_delta.dirty_chunks, vec![0, 1]);
+        assert_eq!(final_delta.page_ranges, [[0, 2 << 20]]);
         assert!(!vmm.vm.dirty_logging_enabled());
     }
 
