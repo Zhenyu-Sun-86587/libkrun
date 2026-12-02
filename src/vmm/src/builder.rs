@@ -645,22 +645,75 @@ enum BootMemory {
     KernelCowTarget,
 }
 
+struct DeviceBuses {
+    exit_evt: EventFd,
+    mmio: MMIODeviceManager,
+    #[cfg(target_arch = "x86_64")]
+    pio: PortIODeviceManager,
+}
+
+impl DeviceBuses {
+    fn new(
+        #[cfg(target_arch = "x86_64")] ram: (u64, u64),
+        #[cfg(target_arch = "x86_64")] serial: Vec<Arc<Mutex<Serial>>>,
+    ) -> Result<Self, StartMicrovmError> {
+        let exit_evt = EventFd::new(utils::eventfd::EFD_NONBLOCK)
+            .map_err(Error::EventFd)
+            .map_err(StartMicrovmError::Internal)?;
+        #[cfg(target_arch = "x86_64")]
+        let pio = PortIODeviceManager::new(
+            Arc::new(Mutex::new(Cmos::new(ram.0, ram.1))),
+            serial,
+            exit_evt
+                .try_clone()
+                .map_err(Error::EventFd)
+                .map_err(StartMicrovmError::Internal)?,
+        )
+        .map_err(Error::CreateLegacyDevice)
+        .map_err(StartMicrovmError::Internal)?;
+        Ok(Self {
+            exit_evt,
+            mmio: MMIODeviceManager::new(
+                &mut arch::MMIO_MEM_START.clone(),
+                (arch::IRQ_BASE, arch::IRQ_MAX),
+            ),
+            #[cfg(target_arch = "x86_64")]
+            pio,
+        })
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk", not(feature = "tee")))]
 pub struct IncomingKvm {
     pub memory: GuestMemoryMmap,
     vm: Vm,
-    irq: KvmIoapic,
-    vcpus: Vec<kvm_ioctls::VcpuFd>,
+    devices: DeviceBuses,
+    intc: IrqChip,
+    vcpus: Vec<Vcpu>,
+    balloon: PreparedBalloon,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk", not(feature = "tee")))]
 impl IncomingKvm {
     pub fn prepare(memory: GuestMemoryMmap, cpus: u8) -> Result<Self, StartMicrovmError> {
         let vm = setup_vm(&memory, false)?;
-        let irq = KvmIoapic::new(vm.fd()).map_err(StartMicrovmError::CreateKvmIrqChip)?;
-        let vcpus = (0..u64::from(cpus)).map(|id| vm.fd().create_vcpu(id).map_err(crate::vstate::Error::VcpuFd))
-            .collect::<Result<_, _>>().map_err(|error| StartMicrovmError::Internal(Error::Vcpu(error)))?;
-        Ok(Self { memory, vm, irq, vcpus })
+        let mut devices = DeviceBuses::new((0, 0), Vec::new())?;
+        let (intc, vcpus) = prepare_kvm_devices(&vm, cpus, &mut devices, None)?;
+        let balloon = prepare_balloon(&vm, memory.clone(), &mut devices.mmio, intc.clone())?;
+        Ok(Self {
+            memory,
+            vm,
+            devices,
+            intc,
+            vcpus,
+            balloon,
+        })
+    }
+
+    fn matches_memory(&self, verified: &GuestMemoryMmap) -> bool {
+        use vm_memory::GuestMemoryRegion;
+        let slot = |region: &GuestRegionMmap| (region.start_addr(), region.len(), region.as_ptr());
+        self.memory.iter().map(slot).eq(verified.iter().map(slot))
     }
 }
 
@@ -673,7 +726,10 @@ pub fn build_incoming_migration(
     restore: RestoreCtx,
     incoming: IncomingKvm,
 ) -> Result<Arc<Mutex<Vmm>>, StartMicrovmError> {
-    if vm_resources.guest_target.is_none() || vm_resources.split_irqchip
+    if vm_resources.guest_target.is_none()
+        || vm_resources.split_irqchip
+        || vm_resources.nested_enabled
+        || !vm_resources.serial_consoles.is_empty()
         || usize::from(vm_resources.vcpu_config().vcpu_count) != incoming.vcpus.len() {
         return Err(StartMicrovmError::GuestMemoryMmap("incoming VM resources differ from preparation".into()));
     }
@@ -1153,16 +1209,24 @@ fn build_microvm_with_memory(
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk", not(feature = "tee")))]
     #[allow(unused_mut)]
-    let (mut vm, incoming_irq, mut incoming_vcpus) = match incoming {
+    let (mut vm, incoming_buses, incoming_cpus, incoming_balloon) = match incoming {
         Some(prepared) => {
-            use vm_memory::GuestMemoryRegion;
-            if prepared.memory.iter().map(|region| (region.as_ptr(), region.len()))
-                .ne(guest_memory.iter().map(|region| (region.as_ptr(), region.len()))) {
+            if !prepared.matches_memory(&guest_memory) {
                 return Err(StartMicrovmError::GuestMemoryMmap("incoming KVM memslots no longer match the verified memory".into()));
             }
-            (prepared.vm, Some(prepared.irq), Some(prepared.vcpus.into_iter()))
+            (
+                prepared.vm,
+                Some(prepared.devices),
+                Some((prepared.intc, prepared.vcpus)),
+                Some(prepared.balloon),
+            )
         }
-        None => (setup_vm(&guest_memory, vm_resources.nested_enabled)?, None, None),
+        None => (
+            setup_vm(&guest_memory, vm_resources.nested_enabled)?,
+            None,
+            None,
+            None,
+        ),
     };
     #[cfg(all(not(feature = "tee"), not(target_os = "windows"),
         not(all(target_os = "linux", target_arch = "x86_64", feature = "blk"))))]
@@ -1356,40 +1420,48 @@ fn build_microvm_with_memory(
         serial_devices.push(setup_serial_device(event_manager, input, output)?);
     }
 
-    let exit_evt = EventFd::new(utils::eventfd::EFD_NONBLOCK)
-        .map_err(Error::EventFd)
-        .map_err(StartMicrovmError::Internal)?;
-    #[cfg(unix)]
-    exit_on_sigterm(&exit_evt);
-
-    #[cfg(target_arch = "x86_64")]
-    // Safe to unwrap 'serial_device' as it's always 'Some' on x86_64.
-    // x86_64 uses the i8042 reset event as the Vmm exit event.
-    let mut pio_device_manager = PortIODeviceManager::new(
-        Arc::new(Mutex::new(Cmos::new(
-            arch_memory_info.ram_below_gap,
-            arch_memory_info.ram_above_gap,
-        ))),
-        serial_devices,
-        exit_evt
-            .try_clone()
-            .map_err(Error::EventFd)
-            .map_err(StartMicrovmError::Internal)?,
-    )
-    .map_err(Error::CreateLegacyDevice)
-    .map_err(StartMicrovmError::Internal)?;
-
-    // Instantiate the MMIO device manager.
-    // 'mmio_base' address has to be an address which is protected by the kernel
-    // and is architectural specific.
+    let create_buses = || {
+        DeviceBuses::new(
+            #[cfg(target_arch = "x86_64")]
+            (
+                arch_memory_info.ram_below_gap,
+                arch_memory_info.ram_above_gap,
+            ),
+            #[cfg(target_arch = "x86_64")]
+            serial_devices,
+        )
+    };
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "blk",
+        not(feature = "tee")
+    ))]
+    let mut buses = match incoming_buses {
+        Some(buses) => {
+            // The staged PIO bus owns the same CMOS that will be used by the
+            // verified Guest. Its geometry only becomes known at Start.
+            *buses.pio.cmos.lock().unwrap() = Cmos::new(
+                arch_memory_info.ram_below_gap,
+                arch_memory_info.ram_above_gap,
+            );
+            buses
+        }
+        None => create_buses()?,
+    };
+    #[cfg(not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "blk",
+        not(feature = "tee")
+    )))]
     #[allow(unused_mut)]
-    let mut mmio_device_manager = MMIODeviceManager::new(
-        &mut (arch::MMIO_MEM_START.clone()),
-        (arch::IRQ_BASE, arch::IRQ_MAX),
-    );
+    let mut buses = create_buses()?;
+    #[cfg(unix)]
+    exit_on_sigterm(&buses.exit_evt);
     #[cfg(all(target_os = "linux", target_arch = "aarch64", snapshot_supported))]
     if restore_board.is_some() {
-        mmio_device_manager.use_intid_numbering();
+        buses.mmio.use_intid_numbering();
     }
 
     #[cfg(target_os = "macos")]
@@ -1409,29 +1481,31 @@ fn build_microvm_with_memory(
     // while on aarch64 we need to do it the other way around.
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     {
-        #[cfg(all(feature = "blk", not(feature = "tee")))]
-        let early_irq = incoming_irq.map(|irq| Box::new(irq) as Box<dyn IrqChipT>);
+        let creation_config = &vcpu_config;
+        #[cfg(not(feature = "tee"))]
+        let creation_config = prototype_cpu_topology.as_ref().unwrap_or(creation_config);
         #[cfg(not(all(feature = "blk", not(feature = "tee"))))]
-        let early_irq: Option<Box<dyn IrqChipT>> = None;
-        let ioapic: Box<dyn IrqChipT> = if let Some(irq) = early_irq {
-            irq
-        } else if vm_resources.split_irqchip {
-            Box::new(
-                IoApic::new(vm.fd(), _sender.clone())
-                    .map_err(StartMicrovmError::CreateKvmIrqChip)?,
-            )
-        } else {
-            Box::new(KvmIoapic::new(vm.fd()).map_err(StartMicrovmError::CreateKvmIrqChip)?)
+        let incoming_cpus = None;
+        (intc, vcpus) = match incoming_cpus {
+            Some((intc, vcpus)) => {
+                if vcpus.len() != usize::from(vcpu_config.vcpu_count)
+                    || creation_config.nested_enabled
+                {
+                    return Err(StartMicrovmError::GuestMemoryMmap(
+                        "incoming vCPUs differ from the verified topology".into(),
+                    ));
+                }
+                (intc, vcpus)
+            }
+            None => prepare_kvm_devices(
+                &vm,
+                vcpu_config.vcpu_count,
+                &mut buses,
+                vm_resources.split_irqchip.then(|| _sender.clone()),
+                #[cfg(feature = "tee")]
+                _sender,
+            )?,
         };
-        intc = Arc::new(Mutex::new(IrqChipDevice::new(ioapic)));
-
-        attach_legacy_devices(
-            &vm,
-            vm_resources.split_irqchip,
-            &mut pio_device_manager,
-            &mut mmio_device_manager,
-            Some(intc.clone()),
-        )?;
 
         // When restoring (fork/hibernate) the guest is past boot: skip boot vCPU
         // setup, which writes boot page tables/GDT into guest memory via
@@ -1440,27 +1514,26 @@ fn build_microvm_with_memory(
         let kernel_boot =
             !restoring && vm_resources.firmware_config.is_none() && !cfg!(feature = "tee");
 
-        let created_count = vcpu_config.vcpu_count;
-        let creation_config = &vcpu_config;
-        #[cfg(not(feature = "tee"))]
-        let creation_config = prototype_cpu_topology.as_ref().unwrap_or(creation_config);
-        vcpus = create_vcpus_x86_64(
-            &vm,
-            creation_config,
-            created_count,
-            &guest_memory,
-            payload_config.entry_addr,
-            &pio_device_manager.io_bus,
-            &exit_evt,
-            kernel_boot,
-            payload_config.pvh,
-            #[cfg(all(feature = "blk", not(feature = "tee")))]
-            incoming_vcpus.as_mut(),
-            #[cfg(feature = "tee")]
-            _sender,
-        )
-        .map_err(StartMicrovmError::Internal)?;
+        for vcpu in &mut vcpus {
+            vcpu.configure_x86_64(
+                &guest_memory,
+                payload_config.entry_addr,
+                creation_config,
+                kernel_boot,
+                payload_config.pvh,
+            )
+            .map_err(Error::Vcpu)
+            .map_err(StartMicrovmError::Internal)?;
+        }
     }
+
+    #[allow(unused_mut)]
+    let DeviceBuses {
+        exit_evt,
+        mmio: mut mmio_device_manager,
+        #[cfg(target_arch = "x86_64")]
+            pio: mut pio_device_manager,
+    } = buses;
 
     // x86_64 on WHP: the interrupt controller is the WHP IOAPIC, and vCPUs are
     // backed by WHP virtual processors (no KVM ioctls / cpuid/msr fixups here —
@@ -1868,8 +1941,13 @@ fn build_microvm_with_memory(
     }
 
     vmm_timing!("before device attach");
+    #[cfg(all(
+        not(feature = "tee"),
+        not(all(target_os = "linux", target_arch = "x86_64", feature = "blk"))
+    ))]
+    let incoming_balloon = None;
     #[cfg(not(feature = "tee"))]
-    attach_balloon_device(&mut vmm, event_manager, intc.clone())?;
+    attach_balloon_device(&mut vmm, event_manager, intc.clone(), incoming_balloon)?;
 
     #[cfg(all(
         any(target_os = "linux", target_os = "macos"),
@@ -3939,51 +4017,63 @@ fn attach_legacy_devices(
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-#[allow(clippy::too_many_arguments)]
-fn create_vcpus_x86_64(
+fn prepare_kvm_devices(
     vm: &Vm,
-    vcpu_config: &VcpuConfig,
-    created_count: u8,
-    guest_mem: &GuestMemoryMmap,
-    entry_addr: GuestAddress,
+    count: u8,
+    buses: &mut DeviceBuses,
+    split: Option<Sender<WorkerMessage>>,
+    #[cfg(feature = "tee")] pm_sender: Sender<WorkerMessage>,
+) -> Result<(IrqChip, Vec<Vcpu>), StartMicrovmError> {
+    let split_irqchip = split.is_some();
+    let ioapic: Box<dyn IrqChipT> = match split {
+        Some(sender) => {
+            Box::new(IoApic::new(vm.fd(), sender).map_err(StartMicrovmError::CreateKvmIrqChip)?)
+        }
+        None => Box::new(KvmIoapic::new(vm.fd()).map_err(StartMicrovmError::CreateKvmIrqChip)?),
+    };
+    let intc = Arc::new(Mutex::new(IrqChipDevice::new(ioapic)));
+    attach_legacy_devices(
+        vm,
+        split_irqchip,
+        &mut buses.pio,
+        &mut buses.mmio,
+        Some(intc.clone()),
+    )?;
+    let vcpus = allocate_vcpus_x86_64(
+        vm,
+        count,
+        &buses.pio.io_bus,
+        &buses.exit_evt,
+        #[cfg(feature = "tee")]
+        pm_sender,
+    )
+    .map_err(StartMicrovmError::Internal)?;
+    Ok((intc, vcpus))
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn allocate_vcpus_x86_64(
+    vm: &Vm,
+    count: u8,
     io_bus: &devices::Bus,
     exit_evt: &EventFd,
-    kernel_boot: bool,
-    pvh: bool,
-    #[cfg(all(feature = "blk", not(feature = "tee")))]
-    mut incoming: Option<&mut std::vec::IntoIter<kvm_ioctls::VcpuFd>>,
     #[cfg(feature = "tee")] pm_sender: Sender<WorkerMessage>,
 ) -> super::Result<Vec<Vcpu>> {
-    let mut vcpus = Vec::with_capacity(created_count as usize);
-    for cpu_index in 0..created_count {
-        #[cfg(all(feature = "blk", not(feature = "tee")))]
-        let prepared = incoming.as_mut().map(|vcpus| vcpus.next().ok_or(Error::Vcpu(crate::vstate::Error::VcpuFd(
-            kvm_ioctls::Error::new(libc::EINVAL),
-        )))).transpose()?;
-        #[cfg(not(all(feature = "blk", not(feature = "tee"))))]
-        let prepared = None;
-        let fd = match prepared {
-            Some(fd) => fd,
-            None => vm.fd().create_vcpu(u64::from(cpu_index)).map_err(crate::vstate::Error::VcpuFd).map_err(Error::Vcpu)?,
-        };
-        let mut vcpu = Vcpu::from_x86_64_fd(
-            cpu_index,
-            fd,
-            vm.supported_cpuid().clone(),
-            vm.supported_msrs().clone(),
-            io_bus.clone(),
-            exit_evt.try_clone().map_err(Error::EventFd)?,
-            #[cfg(feature = "tee")]
-            pm_sender.clone(),
-        )
-        .map_err(Error::Vcpu)?;
-
-        vcpu.configure_x86_64(guest_mem, entry_addr, vcpu_config, kernel_boot, pvh)
-            .map_err(Error::Vcpu)?;
-
-        vcpus.push(vcpu);
-    }
-    Ok(vcpus)
+    (0..count)
+        .map(|id| {
+            Vcpu::new_x86_64(
+                id,
+                vm.fd(),
+                vm.supported_cpuid().clone(),
+                vm.supported_msrs().clone(),
+                io_bus.clone(),
+                exit_evt.try_clone().map_err(Error::EventFd)?,
+                #[cfg(feature = "tee")]
+                pm_sender.clone(),
+            )
+            .map_err(Error::Vcpu)
+        })
+        .collect()
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
@@ -4107,32 +4197,54 @@ fn create_vcpus_riscv64(
     Ok(vcpus)
 }
 
-/// Attaches an virtio mmio device to the device manager.
+/// Attaches a virtio MMIO device to the device manager.
 fn attach_mmio_device(
     vmm: &mut Vmm,
     id: String,
     intc: IrqChip,
     device: Arc<Mutex<dyn VirtioDevice>>,
 ) -> std::result::Result<(), device_manager::mmio::Error> {
+    let memory = vmm.guest_memory().clone();
+    let (_mmio_base, _irq) = register_mmio_device(
+        &vmm.vm,
+        memory,
+        &mut vmm.mmio_device_manager,
+        id,
+        intc,
+        device,
+    )?;
+    #[cfg(target_arch = "x86_64")]
+    vmm.mmio_device_manager
+        .add_device_to_cmdline(&mut vmm.kernel_cmdline, _mmio_base, _irq)?;
+    Ok(())
+}
+
+fn register_mmio_device(
+    _vm: &Vm,
+    memory: GuestMemoryMmap,
+    manager: &mut MMIODeviceManager,
+    id: String,
+    intc: IrqChip,
+    device: Arc<Mutex<dyn VirtioDevice>>,
+) -> Result<(u64, u32), device_manager::mmio::Error> {
     // On WHP a host thread bridges the device's interrupt eventfd to the IOAPIC
     // (no kernel-side irqfd); keep a handle to the IRQ chip for that watcher.
     #[cfg(target_os = "windows")]
     let irq_intc = intc.clone();
-    let mmio_device = MmioTransport::new(vmm.guest_memory().clone(), intc, device)?;
+    let mmio_device = MmioTransport::new(memory, intc, device)?;
 
     let type_id = mmio_device.locked_device().device_type();
-    let _cmdline = &mut vmm.kernel_cmdline;
 
     #[cfg(target_os = "linux")]
-    let (_mmio_base, _irq) =
-        vmm.mmio_device_manager
-            .register_mmio_device(vmm.vm.fd(), mmio_device, type_id, id)?;
+    {
+        manager.register_mmio_device(_vm.fd(), mmio_device, type_id, id)
+    }
     #[cfg(target_os = "macos")]
-    let (_mmio_base, _irq) =
-        vmm.mmio_device_manager
-            .register_mmio_device(mmio_device, type_id, id)?;
+    {
+        manager.register_mmio_device(mmio_device, type_id, id)
+    }
     #[cfg(target_os = "windows")]
-    let (_mmio_base, _irq) = {
+    {
         // Clone the device's interrupt eventfd before the transport is moved into
         // the manager, then spawn a watcher that raises the IOAPIC line whenever
         // the device signals an IRQ (the WHP analogue of KVM's irqfd).
@@ -4140,9 +4252,7 @@ fn attach_mmio_device(
             .interrupt_evt()
             .try_clone()
             .map_err(device_manager::mmio::Error::EventFd)?;
-        let (mmio_base, irq) =
-            vmm.mmio_device_manager
-                .register_mmio_device(mmio_device, type_id, id)?;
+        let (mmio_base, irq) = manager.register_mmio_device(mmio_device, type_id, id)?;
         std::thread::Builder::new()
             .name(format!("whp-irq-{irq}"))
             .spawn(move || {
@@ -4153,14 +4263,8 @@ fn attach_mmio_device(
                 }
             })
             .map_err(device_manager::mmio::Error::EventFd)?;
-        (mmio_base, irq)
-    };
-
-    #[cfg(target_arch = "x86_64")]
-    vmm.mmio_device_manager
-        .add_device_to_cmdline(_cmdline, _mmio_base, _irq)?;
-
-    Ok(())
+        Ok((mmio_base, irq))
+    }
 }
 
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
@@ -4733,26 +4837,49 @@ fn guest_phys_limit(cpuid: &CpuId) -> Option<u64> {
 }
 
 #[cfg(not(feature = "tee"))]
+type PreparedBalloon = (Arc<Mutex<devices::virtio::Balloon>>, (u64, u32));
+
+#[cfg(not(feature = "tee"))]
+fn prepare_balloon(
+    vm: &Vm,
+    memory: GuestMemoryMmap,
+    manager: &mut MMIODeviceManager,
+    intc: IrqChip,
+) -> Result<PreparedBalloon, StartMicrovmError> {
+    let balloon = devices::virtio::Balloon::new().map_err(
+        |devices::virtio::balloon::BalloonError::EventFd(error)| {
+            StartMicrovmError::Internal(Error::EventFd(error))
+        },
+    )?;
+    let balloon = Arc::new(Mutex::new(balloon));
+    let id = String::from(balloon.lock().unwrap().id());
+    let slot = register_mmio_device(vm, memory, manager, id, intc, balloon.clone())
+        .map_err(StartMicrovmError::RegisterBalloonDevice)?;
+    Ok((balloon, slot))
+}
+
+#[cfg(not(feature = "tee"))]
 fn attach_balloon_device(
     vmm: &mut Vmm,
     event_manager: &mut EventManager,
     intc: IrqChip,
-) -> std::result::Result<(), StartMicrovmError> {
-    use self::StartMicrovmError::*;
-
-    let balloon = Arc::new(Mutex::new(devices::virtio::Balloon::new().unwrap()));
-
+    prepared: Option<PreparedBalloon>,
+) -> Result<(), StartMicrovmError> {
+    let (balloon, (_base, _irq)) = match prepared {
+        Some(balloon) => balloon,
+        None => {
+            let memory = vmm.guest_memory().clone();
+            prepare_balloon(&vmm.vm, memory, &mut vmm.mmio_device_manager, intc)?
+        }
+    };
+    #[cfg(target_arch = "x86_64")]
+    vmm.mmio_device_manager
+        .add_device_to_cmdline(&mut vmm.kernel_cmdline, _base, _irq)
+        .map_err(StartMicrovmError::RegisterBalloonDevice)?;
     event_manager
         .add_subscriber(balloon.clone())
-        .map_err(RegisterEvent)?;
-
-    let id = String::from(balloon.lock().unwrap().id());
-
-    vmm.set_balloon(balloon.clone());
-
-    // The device mutex mustn't be locked here otherwise it will deadlock.
-    attach_mmio_device(vmm, id, intc.clone(), balloon).map_err(RegisterBalloonDevice)?;
-
+        .map_err(StartMicrovmError::RegisterEvent)?;
+    vmm.set_balloon(balloon);
     Ok(())
 }
 
@@ -5130,9 +5257,9 @@ pub mod tests {
 
     #[test]
     #[cfg(all(target_arch = "x86_64", target_os = "linux", feature = "blk", not(feature = "tee")))]
-    fn incoming_kvm_maps_bytes_written_after_memslot_registration() {
+    fn incoming_kvm_keeps_memslots_and_devices_inactive_until_restore() {
         use std::os::unix::fs::FileExt;
-        use vm_memory::Bytes;
+        use vm_memory::GuestMemoryRegion;
 
         let writer = tempfile::NamedTempFile::new().unwrap();
         let memory = writer.as_file();
@@ -5141,6 +5268,28 @@ pub mod tests {
         let layout = [crate::snapshot::MemoryRegionDesc { gpa: 0, len: 2 << 20 }];
         let generation = crate::layered_restore::Generation::from_immutable_file(&layout, &fd).unwrap();
         let target = IncomingKvm::prepare(generation.restore_dense().unwrap(), 2).unwrap();
+        assert!(target.matches_memory(&target.memory.clone()));
+        let region = target.memory.iter().next().unwrap();
+        // The non-owning alias leaves the host address and size unchanged.
+        let alias = unsafe {
+            MmapRegion::build_raw(
+                region.as_ptr(),
+                region.len() as usize,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+            )
+        }
+        .unwrap();
+        let shifted = GuestMemoryMmap::from_regions(vec![
+            GuestRegionMmap::new(alias, GuestAddress(2 << 20)).unwrap(),
+        ])
+        .unwrap();
+        assert!(!target.matches_memory(&shifted));
+        assert!(target.devices.pio.io_bus.read(0, 0x70, &mut [0; 1]));
+        let (balloon, (base, irq)) = &target.balloon;
+        assert_eq!((*base, *irq), (arch::MMIO_MEM_START, arch::IRQ_BASE));
+        assert!(target.devices.mmio.bus.read(0, *base, &mut [0; 4]));
+        assert!(!balloon.lock().unwrap().is_activated());
         let mut before = [0xff; 4];
         target.memory.read_slice(&mut before, GuestAddress(1 << 20)).unwrap();
         assert_eq!(before, [0; 4]);
@@ -5171,20 +5320,20 @@ pub mod tests {
         // Dummy entry_addr, vcpus will not boot.
         let entry_addr = GuestAddress(0);
         let bus = devices::Bus::new();
-        let vcpu_vec = create_vcpus_x86_64(
+        let exit_evt = EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap();
+        let mut vcpu_vec = allocate_vcpus_x86_64(
             &vm,
-            &vcpu_config,
             vcpu_count,
-            &guest_memory,
-            entry_addr,
             &bus,
-            &EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
-            true,
-            false,
-            #[cfg(all(feature = "blk", not(feature = "tee")))]
-            None,
+            &exit_evt,
+            #[cfg(feature = "tee")]
+            crossbeam_channel::unbounded().0,
         )
         .unwrap();
+        for vcpu in &mut vcpu_vec {
+            vcpu.configure_x86_64(&guest_memory, entry_addr, &vcpu_config, true, false)
+                .unwrap();
+        }
         assert_eq!(vcpu_vec.len(), vcpu_count as usize);
     }
 
