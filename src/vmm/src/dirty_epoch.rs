@@ -249,7 +249,6 @@ impl DirtyEpochSession {
                     self.pending_pages[page / 64 + 1] |= c >> (64 - shift);
                 }
             }
-
         }
 
         Ok(HarvestCounts {
@@ -935,7 +934,8 @@ impl Vmm {
                         Some([last, len]) if *last + *len == offset => *len += length,
                         _ => spans.push([offset, length]),
                     }
-                    if spans.len() > 4096 {
+                    // Leave space for the device inventory in the 64 KiB control header.
+                    if spans.len() > 1024 {
                         return Err("final page ranges exceed control header limit".into());
                     }
                     bits &= !(u64::MAX >> (64 - count) << start);
@@ -1227,9 +1227,10 @@ mod tests {
         for &[offset, length] in &delta.page_ranges {
             let start = offset as usize;
             let end = (offset + length) as usize;
-            read_flat_chunk_nonzero(&vmm.guest_memory, &regions, start as u64, &mut shadow[start..end],
-                &mut SparseExtents::new(), &mut RoundSpans::default())
-                .unwrap();
+            if !read_flat_chunk_nonzero(&vmm.guest_memory, &regions, offset, &mut shadow[start..end],
+                &mut SparseExtents::new(), &mut RoundSpans::default()).unwrap() {
+                shadow[start..end].fill(0);
+            }
         }
     }
 
@@ -1317,6 +1318,7 @@ mod tests {
         // Post-round-3 writes before freeze: SAME page 4 + new page 7 (0x7000).
         run_real_mode_write(&mut vcpu, 0x4000, 0x77);
         run_real_mode_write(&mut vcpu, 0x7000, 0x88);
+        vmm.guest_memory.write_slice(&[0], GuestAddress(0x6000)).unwrap();
 
         vmm.run_state = VmmRunState::Paused;
         vmm.devices_quiesced = true;
@@ -1325,15 +1327,16 @@ mod tests {
         assert_eq!(final_delta.taint_reason, None);
         assert!(final_delta.manual_protect);
         assert_eq!(final_delta.kvm_dirty_pages, 2);
-        assert_eq!(final_delta.repeated_dirty_pages, 1);
-        assert_eq!(final_delta.page_ranges, [[0x4000, 4096], [0x7000, 4096]]);
+        assert_eq!(final_delta.repeated_dirty_pages, 2);
+        assert_eq!(final_delta.userspace_dirty_pages, 1);
+        assert_eq!(final_delta.page_ranges, [[0x4000, 4096], [0x6000, 8192]]);
         assert!(!vmm.vm.dirty_logging_enabled());
 
         apply_frozen_delta_to_shadow(&vmm, &mut shadow, &final_delta);
         assert_eq!(shadow, snapshot_full_ram(&vmm));
         assert_eq!(shadow[0x4000], 0x77);
         assert_eq!(shadow[0x5000], 0x22);
-        assert_eq!(shadow[0x6000], 0x44);
+        assert_eq!(shadow[0x6000], 0);
         assert_eq!(shadow[0x7000], 0x88);
     }
 
