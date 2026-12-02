@@ -1485,7 +1485,7 @@ fn build_microvm_with_memory(
         #[cfg(not(feature = "tee"))]
         let creation_config = prototype_cpu_topology.as_ref().unwrap_or(creation_config);
         #[cfg(not(all(feature = "blk", not(feature = "tee"))))]
-        let incoming_cpus = None;
+        let incoming_cpus: Option<(IrqChip, Vec<Vcpu>)> = None;
         (intc, vcpus) = match incoming_cpus {
             Some((intc, vcpus)) => {
                 if vcpus.len() != usize::from(vcpu_config.vcpu_count)
