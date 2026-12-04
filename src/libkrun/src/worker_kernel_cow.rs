@@ -188,6 +188,32 @@ pub unsafe extern "C" fn krun_import_worker_kernel_cow_anchor_v1(
 /// The caller supplies a live, writable output descriptor for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn krun_write_worker_kernel_cow_anchor_v1(fd: i32) -> i32 {
+    // SAFETY: the caller lends the output descriptor for this call.
+    unsafe { write_anchor(fd, |anchor, output| anchor.write_to(output)) }
+}
+
+/// Write a range in packed guest RAM order from the same immutable anchor.
+///
+/// # Safety
+/// The caller lends a writable descriptor for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn krun_write_worker_kernel_cow_anchor_range_v1(
+    fd: i32,
+    offset: u64,
+    length: u64,
+) -> i32 {
+    // SAFETY: the caller lends the output descriptor for this call.
+    unsafe {
+        write_anchor(fd, |anchor, output| {
+            anchor.write_range_to(output, offset, length)
+        })
+    }
+}
+
+unsafe fn write_anchor(
+    fd: i32,
+    write: impl FnOnce(&ReadOnlyAnchor, BorrowedFd<'_>) -> io::Result<()>,
+) -> i32 {
     clear_last_error();
     if fd < 0 {
         return -libc::EINVAL;
@@ -198,7 +224,7 @@ pub unsafe extern "C" fn krun_write_worker_kernel_cow_anchor_v1(fd: i32) -> i32 
     };
     // SAFETY: the output remains open and owned by the caller.
     let output = unsafe { BorrowedFd::borrow_raw(fd) };
-    anchor.write_to(output).map_or_else(set_io_error, |_| 0)
+    write(anchor, output).map_or_else(set_io_error, |_| 0)
 }
 
 pub(super) fn validate(ctx: &ContextConfig, parked_target: bool) -> Result<(), String> {

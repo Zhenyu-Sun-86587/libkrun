@@ -1420,6 +1420,8 @@ int32_t krun_import_worker_kernel_cow_anchor_v1(int32_t donor_pidfd,
 /* Borrow the writable fd and stream packed RAM in region order. Any error
  * means the transfer may be partial and the receiver must discard it. */
 int32_t krun_write_worker_kernel_cow_anchor_v1(int32_t fd);
+/* Same contract for a nonempty byte range in packed RAM order. */
+int32_t krun_write_worker_kernel_cow_anchor_range_v1(int32_t fd, uint64_t offset, uint64_t length);
 #endif
 #endif
 

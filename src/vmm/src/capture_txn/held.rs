@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::DeviceInfo;
+use crate::dirty_epoch::FrozenDirtyDelta;
 use crate::kernel_cow::{MAX_CHECKPOINT_BYTES, RamLayout};
 use crate::managed_block_restore::{
     ParkedWriter, ParkedWriterTransition, parked_block_binding, verify_parked_block_binding,
@@ -158,6 +159,7 @@ pub struct HeldKernelCowExport {
     layout: RamLayout,
     checkpoint: Vec<u8>,
     devices: Vec<DeviceInfo>,
+    precopy_final: Option<FrozenDirtyDelta>,
 }
 
 impl HeldKernelCowExport {
@@ -172,7 +174,7 @@ impl HeldKernelCowExport {
             .regions()
             .map(|(guest, size)| json!({"guest_start":guest.raw_value(),"size":size}))
             .collect::<Vec<_>>();
-        let head = json!({
+        let mut head = json!({
             "protocol":"KernelCowHeld/1",
             "session":self.token.session,
             "hold_token":format!("{:032x}",self.token.nonce),
@@ -180,6 +182,9 @@ impl HeldKernelCowExport {
             "checkpoint_bytes":self.checkpoint.len(),
             "devices":self.devices,
         });
+        if let Some(delta) = &self.precopy_final {
+            head["precopy_final"] = json!(delta);
+        }
         writeln!(output, "OK {head}")?;
         output.write_all(&self.checkpoint)?;
         Ok(())
@@ -475,6 +480,7 @@ impl Vmm {
                     layout,
                     checkpoint,
                     devices: inventory,
+                    precopy_final,
                 }),
                 imported: false,
             });

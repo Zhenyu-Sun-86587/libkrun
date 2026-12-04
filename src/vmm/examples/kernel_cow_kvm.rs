@@ -423,6 +423,15 @@ mod smoke {
                 .unwrap();
             let memory = vmm.lock().unwrap().guest_memory().clone();
             until(&memory, MARKER, 0x31);
+            const PRECOPY: &str = "9 00000000000000000000000000000009";
+            let precopy = vmm.lock().unwrap().dirty_epoch_coverage().supported;
+            if precopy {
+                vmm.lock()
+                    .unwrap()
+                    .precopy_control("PRECOPY_START", PRECOPY)
+                    .unwrap();
+                Vmm::precopy_read_round_export(&vmm, &format!("{PRECOPY} 1")).unwrap();
+            }
             let mut source = vmm.lock().unwrap();
             park(&mut source, &memory, TOKEN);
             source.prepare_held_kernel_cow(TOKEN).unwrap();
@@ -449,11 +458,30 @@ mod smoke {
                     .held_kernel_cow_export("2 00000000000000000000000000000001")
                     .is_err()
             );
+            let mut wire = Vec::new();
             source
                 .held_kernel_cow_export(TOKEN)
                 .unwrap()
-                .write_to(&mut output)
+                .write_to(&mut wire)
                 .unwrap();
+            if precopy {
+                let end = wire.iter().position(|&b| b == b'\n').unwrap();
+                let header: serde_json::Value = serde_json::from_slice(&wire[3..end]).unwrap();
+                let delta = &header["precopy_final"];
+                assert_eq!(delta["session"], 9);
+                assert_eq!(delta["hold_token"], PRECOPY.split_once(' ').unwrap().1);
+                assert_eq!(delta["epoch"], 2);
+                assert_eq!(delta["manual_protect"], true);
+                assert_eq!(delta["coverage_verified"], true);
+                let ranges = delta["page_ranges"].as_array().unwrap();
+                let bytes: u64 = ranges.iter().map(|r| r[1].as_u64().unwrap()).sum();
+                assert!(bytes > 0 && bytes < delta["total_ram_bytes"].as_u64().unwrap());
+                eprintln!(
+                    "verified kernel CoW frozen epoch 2, {bytes} bytes in {} ranges",
+                    ranges.len()
+                );
+            }
+            output.write_all(&wire).unwrap();
             output.flush().unwrap();
             let mut input = io::stdin().lock();
             line(&mut input, "imported");
@@ -633,12 +661,18 @@ mod smoke {
             line(&mut commands, "export");
             anchor.write_to(io::stdout().as_fd()).unwrap();
             reply("anchor exported");
+            let mut offset = String::new();
+            commands.read_line(&mut offset).unwrap();
+            anchor
+                .write_range_to(io::stdout().as_fd(), offset.trim().parse().unwrap(), 1)
+                .unwrap();
             line(&mut commands, "exit");
         }
 
-        fn check_anchor_image(output: &mut impl Read, ranges: &[(GuestAddress, usize)]) {
+        fn check_anchor_image(output: &mut impl Read, ranges: &[(GuestAddress, usize)]) -> u64 {
             let mut buffer = [0; 64 << 10];
             let mut marker = None;
+            let mut packed = 0;
             for &(guest, size) in ranges {
                 let mut gpa = guest.raw_value();
                 let mut remaining = size;
@@ -648,13 +682,15 @@ mod smoke {
                     if let Some(index) = MARKER.raw_value().checked_sub(gpa)
                         && index < length as u64
                     {
-                        marker = Some(buffer[index as usize]);
+                        assert_eq!(buffer[index as usize], 0x31);
+                        marker = Some(packed + index);
                     }
                     remaining -= length;
                     gpa += length as u64;
+                    packed += length as u64;
                 }
             }
-            assert_eq!(marker, Some(0x31));
+            marker.expect("marker in packed anchor RAM")
         }
 
         pub(super) fn target(kernel: &KernelCow, cross_uid: bool) {
@@ -759,8 +795,12 @@ mod smoke {
             assert!(source.0.wait().unwrap().success());
             if let Some((commands, responses, anchor)) = retained.as_mut() {
                 writeln!(commands, "export").unwrap();
-                check_anchor_image(responses, &ranges);
+                let offset = check_anchor_image(responses, &ranges);
                 line(responses, "anchor exported");
+                writeln!(commands, "{offset}").unwrap();
+                let mut marker = [0];
+                responses.read_exact(&mut marker).unwrap();
+                assert_eq!(marker, [0x31]);
                 writeln!(commands, "exit").unwrap();
                 assert!(anchor.0.wait().unwrap().success());
                 println!(

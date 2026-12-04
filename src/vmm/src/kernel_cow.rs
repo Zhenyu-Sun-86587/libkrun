@@ -238,13 +238,32 @@ impl ReadOnlyAnchor {
     /// Stream exactly the packed region bytes without exposing any writable
     /// memory handle. An export is independent of the original source's mm.
     pub fn write_to(&self, output: BorrowedFd<'_>) -> io::Result<()> {
+        self.write_range_to(output, 0, self.0.iter().map(|r| r.len()).sum())
+    }
+
+    /// Offsets address packed RAM, skipping the GPA and host mapping holes.
+    pub fn write_range_to(
+        &self,
+        output: BorrowedFd<'_>,
+        mut offset: u64,
+        mut length: u64,
+    ) -> io::Result<()> {
+        let total: u64 = self.0.iter().map(|r| r.len()).sum();
+        if length == 0 || offset.checked_add(length).is_none_or(|end| end > total) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         for region in self.0.iter() {
+            if offset >= region.len() {
+                offset -= region.len();
+                continue;
+            }
+            let count = length.min(region.len() - offset);
             let host = region
-                .get_host_address(MemoryRegionAddress(0))
+                .get_host_address(MemoryRegionAddress(offset))
                 .map_err(io::Error::other)?;
             // SAFETY: this helper owns a live, read-only anonymous mapping
-            // of the entire region, with no mutable aliases in this mm.
-            let bytes = unsafe { std::slice::from_raw_parts(host, region.len() as usize) };
+            // and the requested bytes lie entirely within this region.
+            let bytes = unsafe { std::slice::from_raw_parts(host, count as usize) };
             for mut chunk in bytes.chunks(1 << 20) {
                 while !chunk.is_empty() {
                     // SAFETY: output is borrowed and chunk is readable for its length.
@@ -264,6 +283,11 @@ impl ReadOnlyAnchor {
                     chunk = &chunk[written as usize..];
                 }
             }
+            length -= count;
+            if length == 0 {
+                break;
+            }
+            offset = 0;
         }
         Ok(())
     }
@@ -700,11 +724,31 @@ mod tests {
         })
         .unwrap();
         let output = tempfile::tempfile().unwrap();
-        ReadOnlyAnchor(memory).write_to(output.as_fd()).unwrap();
+        let anchor = ReadOnlyAnchor(memory);
+        anchor.write_to(output.as_fd()).unwrap();
         assert_eq!(output.metadata().unwrap().len(), (2 * PAGE) as u64);
         let mut actual = [0; 2 * PAGE];
         output.read_exact_at(&mut actual, 0).unwrap();
         assert_eq!(actual[..PAGE], [0x31; PAGE]);
         assert_eq!(actual[PAGE..], [0x53; PAGE]);
+
+        let sparse = tempfile::tempfile().unwrap();
+        anchor
+            .write_range_to(sparse.as_fd(), PAGE as u64 - 1, 3)
+            .unwrap();
+        anchor
+            .write_range_to(sparse.as_fd(), PAGE as u64 + 17, 1)
+            .unwrap();
+        for (offset, length) in [(u64::MAX, 2), (2 * PAGE as u64 - 1, 2), (0, 0)] {
+            assert!(
+                anchor
+                    .write_range_to(sparse.as_fd(), offset, length)
+                    .is_err()
+            );
+        }
+        assert_eq!(sparse.metadata().unwrap().len(), 4);
+        let mut bytes = [0; 4];
+        sparse.read_exact_at(&mut bytes, 0).unwrap();
+        assert_eq!(bytes, [0x31, 0x53, 0x53, 0x53]);
     }
 }
