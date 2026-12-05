@@ -3250,6 +3250,48 @@ pub extern "C" fn krun_set_vm_config(ctx_id: u32, num_vcpus: u8, ram_mib: u32) -
     KRUN_SUCCESS
 }
 
+/// Configure 2 MiB transparent huge pages for this context's guest RAM.
+#[unsafe(no_mangle)]
+pub extern "C" fn krun_set_hugepage_2mb(ctx_id: u32, enable: bool) -> i32 {
+    let mut contexts = CTX_MAP.lock().unwrap();
+    let Some(ctx) = contexts.get_mut(&ctx_id) else {
+        return -libc::ENOENT;
+    };
+    if enable && !cfg!(all(target_os = "linux", not(feature = "tee"))) {
+        return -libc::ENOTSUP;
+    }
+    if enable && ctx.vmr.trusted_memory_merge {
+        return -libc::EINVAL;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    if ctx.worker_kernel_cow.is_some() {
+        return -libc::EBUSY;
+    }
+    ctx.vmr.hugepage_2mb = enable;
+    KRUN_SUCCESS
+}
+
+/// Opt a Native context into the host-authorized KSM trust domain.
+#[unsafe(no_mangle)]
+pub extern "C" fn krun_set_trusted_memory_merge(ctx_id: u32, enable: bool) -> i32 {
+    let mut contexts = CTX_MAP.lock().unwrap();
+    let Some(ctx) = contexts.get_mut(&ctx_id) else {
+        return -libc::ENOENT;
+    };
+    if enable && !cfg!(all(target_os = "linux", not(feature = "tee"))) {
+        return -libc::ENOTSUP;
+    }
+    if enable && ctx.vmr.hugepage_2mb {
+        return -libc::EINVAL;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    if enable && ctx.worker_kernel_cow.is_some() {
+        return -libc::EINVAL;
+    }
+    ctx.vmr.trusted_memory_merge = enable;
+    KRUN_SUCCESS
+}
+
 /// Configure live resource growth before boot; existing checkpoints retain
 /// their captured device topology regardless of these fresh-boot settings.
 #[unsafe(no_mangle)]

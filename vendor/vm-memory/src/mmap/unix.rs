@@ -257,6 +257,66 @@ impl<B: NewBitmap> MmapRegion<B> {
             .build()
     }
 
+    /// Map guest memory at an HVA congruent to its GPA modulo the x86 PMD size.
+    /// MAP_FIXED only replaces pages inside our own live PROT_NONE reservation.
+    /// Shared files retain their exportable FileOffset. A private view must never
+    /// be exported as the owner's shared backing.
+    #[cfg(target_os = "linux")]
+    pub fn build_guest(
+        gpa: u64,
+        size: usize,
+        prot: i32,
+        flags: i32,
+        file: Option<FileOffset>,
+    ) -> Result<Self> {
+        const ALIGN: usize = 2 << 20;
+        let invalid = || Error::Mmap(io::Error::from_raw_os_error(libc::EINVAL));
+        // SAFETY: sysconf has no pointer arguments.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+            .map_err(|_| invalid())?;
+        if size == 0 || !page.is_power_of_two() || !ALIGN.is_multiple_of(page)
+            || flags & (libc::MAP_FIXED | libc::MAP_FIXED_NOREPLACE) != 0
+        {
+            return Err(invalid());
+        }
+        // GuestMemory can also represent byte-addressed ranges that cannot
+        // become KVM memslots. Preserve that generic API for other callers.
+        if !gpa.is_multiple_of(page as u64) {
+            return Self::build(file, size, prot, flags);
+        }
+        let rounded = size.checked_next_multiple_of(page).ok_or_else(invalid)?;
+        let span = rounded.checked_add(ALIGN).ok_or_else(invalid)?;
+        let (fd, offset) = match &file {
+            Some(file) => (file.file().as_raw_fd(), libc::off_t::try_from(file.start()).map_err(|_| invalid())?),
+            None => (-1, 0),
+        };
+        // SAFETY: mmap chooses unused address space. Keep it reserved until the
+        // backing is installed, so concurrent allocations cannot steal the gap.
+        unsafe {
+            let base = libc::mmap(null_mut(), span, libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0);
+            if base == libc::MAP_FAILED {
+                return Err(Error::Mmap(io::Error::last_os_error()));
+            }
+            let lead = (gpa as usize).wrapping_sub(base as usize) & (ALIGN - 1);
+            let addr = base.cast::<u8>().add(lead);
+            if libc::mmap(addr.cast(), size, prot, flags | libc::MAP_FIXED, fd, offset) == libc::MAP_FAILED {
+                let error = io::Error::last_os_error();
+                libc::munmap(base, span);
+                return Err(Error::Mmap(error));
+            }
+            if lead != 0 {
+                libc::munmap(base, lead);
+            }
+            libc::munmap(addr.add(rounded).cast(), span - rounded - lead);
+            Ok(Self {
+                addr, size, bitmap: B::with_len(size), prot, flags,
+                file_offset: file.filter(|_| flags & libc::MAP_SHARED != 0),
+                owned: true, hugetlbfs: None,
+            })
+        }
+    }
+
     /// Creates a mapping based on the provided arguments.
     ///
     /// # Arguments

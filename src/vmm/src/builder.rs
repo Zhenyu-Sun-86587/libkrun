@@ -1004,6 +1004,18 @@ fn build_microvm_with_memory(
             "Kernel CoW uses a fixed CPU and RAM topology".into(),
         ));
     }
+    #[cfg(target_os = "linux")]
+    let ram_policy = if !matches!(memory_profile, BootMemory::Native) {
+        crate::ram_policy::RamPolicy::Default
+    } else if vm_resources.trusted_memory_merge {
+        crate::ram_policy::require_process_ksm_disabled()
+            .map_err(|error| StartMicrovmError::GuestMemoryMmap(error.into()))?;
+        crate::ram_policy::RamPolicy::TrustedKsm
+    } else if vm_resources.hugepage_2mb {
+        crate::ram_policy::RamPolicy::TransparentHugePages
+    } else {
+        crate::ram_policy::RamPolicy::Default
+    };
     let (guest_memory, arch_memory_info, mut _shm_manager, payload_config) =
         create_guest_memory_with_profile(
             boot_memory_mib,
@@ -1012,6 +1024,12 @@ fn build_microvm_with_memory(
             restore_mem,
             memory_profile,
         )?;
+    #[cfg(target_os = "linux")]
+    let device_gpas: Vec<u64> = _shm_manager.regions().iter().map(|(gpa, _)| gpa.raw_value()).collect();
+    #[cfg(target_os = "linux")]
+    if restore_demand_pager.is_none() {
+        ram_policy.apply(&guest_memory, &device_gpas);
+    }
     vmm_timing!("memory created");
 
     #[cfg(all(
@@ -1841,11 +1859,9 @@ fn build_microvm_with_memory(
         #[cfg(target_os = "linux")]
         layered_exports: Vec::new(),
         #[cfg(target_os = "linux")]
-        layered_device_regions: _shm_manager
-            .regions()
-            .iter()
-            .map(|(gpa, _)| gpa.raw_value())
-            .collect(),
+        layered_device_regions: device_gpas,
+        #[cfg(target_os = "linux")]
+        ram_policy,
         #[cfg(target_os = "linux")]
         ram_remap_failure: None,
         restore_incomplete: false,
@@ -1934,6 +1950,30 @@ fn build_microvm_with_memory(
         #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
         pit,
     };
+
+    #[cfg(all(target_os = "linux", fork_continue_supported, feature = "blk"))]
+    if ram_policy != crate::ram_policy::RamPolicy::Default
+        && !restoring
+        && vmm.layered_ram.is_none()
+        && vmm.demand_pager.is_none()
+        && memfd_backed_ram_enabled()
+    {
+        #[cfg(feature = "vhost-user")]
+        let shared_device_ram = !vm_resources.vhost_user_devices.is_empty();
+        #[cfg(not(feature = "vhost-user"))]
+        let shared_device_ram = false;
+        if !shared_device_ram && vmm.guest_memory.iter().all(|region| region.file_offset().is_some()) {
+            // Keep the Native Fork boot image and back its sparse holes with
+            // anonymous RAM, even where the host disables THP for shmem.
+            vmm.adopt_layered_ram().map_err(StartMicrovmError::Internal)?;
+            if let Some(base) = &vmm.layered_ram {
+                base.rebase_quiesced_excluding(&vmm.guest_memory, &vmm.layered_device_regions)
+                    .map_err(|error| StartMicrovmError::GuestMemoryMmap(error.to_string()))?;
+                vmm.layered_ram_needs_full_rebase = false;
+                ram_policy.apply(&vmm.guest_memory, &vmm.layered_device_regions);
+            }
+        }
+    }
 
     // Set raw mode for FDs that are connected to legacy serial devices.
     for serial_tty in serial_ttys {
@@ -3273,6 +3313,29 @@ fn build_memfd_backed_ranges(
     Ok(out)
 }
 
+#[cfg(target_os = "linux")]
+fn create_hugepage_memfd_memory(
+    regions: &[(GuestAddress, usize)],
+    ram_region_count: usize,
+) -> Result<GuestMemoryMmap, String> {
+    let regions = regions.iter().enumerate().map(|(index, &(addr, size))| {
+        if index >= ram_region_count {
+            let file = FileOffset::new(create_guest_ram_memfd(size)?, 0);
+            return vm_memory::GuestRegionMmap::from_range(addr, size, Some(file))
+                .map_err(|error| error.to_string());
+        }
+        let offset = (addr.raw_value() % (2 << 20)) as usize;
+        let total = size.checked_add(offset).ok_or("guest RAM backing length overflows")?;
+        let file = FileOffset::new(create_guest_ram_memfd(total)?, offset as u64);
+        let mapping = vm_memory::mmap::MmapRegion::build_guest(
+            addr.raw_value(), size, libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_NORESERVE, Some(file),
+        ).map_err(|error| error.to_string())?;
+        vm_memory::GuestRegionMmap::new(mapping, addr).ok_or_else(|| "guest RAM region overflows".into())
+    }).collect::<Result<Vec<_>, String>>()?;
+    GuestMemoryMmap::from_regions(regions).map_err(|error| error.to_string())
+}
+
 pub fn create_guest_memory(
     mem_size: usize,
     vm_resources: &VmResources,
@@ -3429,6 +3492,11 @@ fn create_guest_memory_with_profile(
     let use_vhost_user = !vm_resources.vhost_user_devices.is_empty();
     #[cfg(not(all(feature = "vhost-user", target_os = "linux")))]
     let use_vhost_user = false;
+    if use_vhost_user && vm_resources.trusted_memory_merge {
+        return Err(StartMicrovmError::GuestMemoryMmap(
+            "vhost-user requires shared RAM and cannot enroll in KSM".into(),
+        ));
+    }
 
     // Number of guest-RAM regions before the SHM/GPU regions are appended —
     // only the RAM regions are CoW-fork-backed; SHM/GPU stay anonymous.
@@ -3456,7 +3524,11 @@ fn create_guest_memory_with_profile(
             match mode {
                 BootMemory::KernelCowTarget => {
                     let memory = restore_mem
-                        .filter(|restored| layout.matches(&restored.guest_memory))
+                        .filter(|restored| {
+                            layout
+                                .with_pmd(vm_resources.hugepage_2mb)
+                                .is_ok_and(|expected| expected.matches(&restored.guest_memory))
+                        })
                         .ok_or_else(|| {
                             StartMicrovmError::GuestMemoryMmap(
                                 "imported Kernel CoW RAM differs from the target layout".into(),
@@ -3619,11 +3691,21 @@ fn create_guest_memory_with_profile(
         // Backing only the RAM regions left SHM windows anonymous → zeroed on the
         // clone → the guest's file-backed code vanished → triple fault.
         let _ = ram_region_count;
-        let ranges = build_memfd_backed_ranges(&arch_mem_regions, arch_mem_regions.len())
-            .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("memfd backing: {e}")))?;
-        let memory = GuestMemoryMmap::from_ranges_with_files(ranges)
-            .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))?;
-        advise_huge_pages(&memory);
+        let create_memory = || {
+            #[cfg(target_os = "linux")]
+            if vm_resources.hugepage_2mb {
+                return create_hugepage_memfd_memory(&arch_mem_regions, ram_region_count)
+                    .map_err(StartMicrovmError::GuestMemoryMmap);
+            }
+            let ranges = build_memfd_backed_ranges(&arch_mem_regions, arch_mem_regions.len())
+                .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("memfd backing: {e}")))?;
+            GuestMemoryMmap::from_ranges_with_files(ranges)
+                .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))
+        };
+        let memory = create_memory()?;
+        if !vm_resources.trusted_memory_merge && !vm_resources.hugepage_2mb {
+            advise_huge_pages(&memory);
+        }
         memory
     } else {
         #[cfg(target_os = "linux")]
@@ -3637,6 +3719,13 @@ fn create_guest_memory_with_profile(
             .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))?;
         memory
     };
+
+    #[cfg(target_os = "linux")]
+    if vm_resources.hugepage_2mb && matches!(_memory_profile, BootMemory::Native) {
+        for region in guest_mem.iter().take(ram_region_count) {
+            crate::ram_policy::RamPolicy::TransparentHugePages.apply_region(region);
+        }
+    }
 
     let LoadedPayload {
         guest_mem,

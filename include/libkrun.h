@@ -79,6 +79,13 @@ int32_t krun_free_ctx(uint32_t ctx_id);
  */
 int32_t krun_set_vm_config(uint32_t ctx_id, uint8_t num_vcpus, uint32_t ram_mib);
 
+/* Set one of the optional Linux guest RAM policies before boot or import.
+ * Both are disabled by default. KSM requires a host-authorized trust domain
+ * and is exclusive with huge pages and the anonymous Kernel CoW profile.
+ */
+int32_t krun_set_hugepage_2mb(uint32_t ctx_id, bool enable);
+int32_t krun_set_trusted_memory_merge(uint32_t ctx_id, bool enable);
+
 #define KRUN_LIVE_RESIZE_CPU    (1U << 0)
 #define KRUN_LIVE_RESIZE_MEMORY (1U << 1)
 /* Configure fresh-boot CPU/RAM growth; zero disables both (the default).
@@ -1416,6 +1423,11 @@ int32_t krun_import_worker_kernel_cow_anchor_v1(int32_t donor_pidfd,
                                                const struct krun_worker_cow_range_v1 *ranges,
                                                size_t range_count,
                                                uint32_t uid, uint32_t gid);
+/* Same contract for a source configured with the PMD extension. */
+int32_t krun_import_worker_kernel_cow_anchor_pmd_v1(int32_t donor_pidfd,
+                                                   const struct krun_worker_cow_range_v1 *ranges,
+                                                   size_t range_count,
+                                                   uint32_t uid, uint32_t gid);
 
 /* Borrow the writable fd and stream packed RAM in region order. Any error
  * means the transfer may be partial and the receiver must discard it. */

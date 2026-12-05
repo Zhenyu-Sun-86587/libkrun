@@ -49,10 +49,13 @@ pub extern "C" fn krun_enable_worker_kernel_cow_v1(ctx_id: u32) -> i32 {
     let Some(ctx) = contexts.get_mut(&ctx_id) else {
         return -libc::ENOENT;
     };
+    if ctx.vmr.trusted_memory_merge {
+        return -libc::EINVAL;
+    }
     if ctx.worker_kernel_cow.is_some() {
         return -libc::EBUSY;
     }
-    match KernelCow::probe() {
+    match KernelCow::probe().and_then(|kernel| kernel.with_pmd(ctx.vmr.hugepage_2mb)) {
         Ok(kernel) => {
             if let Err(error) = kernel.prohibit_import() {
                 return set_io_error(error);
@@ -114,6 +117,9 @@ pub unsafe extern "C" fn krun_import_worker_kernel_cow_v1(
     let Some(ctx) = contexts.get_mut(&ctx_id) else {
         return -libc::ENOENT;
     };
+    if ctx.vmr.trusted_memory_merge {
+        return -libc::EINVAL;
+    }
     if ctx.worker_kernel_cow.is_some() {
         return -libc::EBUSY;
     }
@@ -131,6 +137,7 @@ pub unsafe extern "C" fn krun_import_worker_kernel_cow_v1(
             uid,
             gid,
             (kvm_group != 0).then_some(kvm_group),
+            ctx.vmr.hugepage_2mb,
         )
     } {
         Ok(ram) => ram,
@@ -157,6 +164,34 @@ pub unsafe extern "C" fn krun_import_worker_kernel_cow_anchor_v1(
     uid: u32,
     gid: u32,
 ) -> i32 {
+    // SAFETY: the caller provides the exact held donor and readable ranges.
+    unsafe { import_worker_anchor(donor_pidfd, ranges, range_count, uid, gid, false) }
+}
+
+/// Retain a read-only capture with the kernel's PMD CoW extension.
+///
+/// # Safety
+/// Same contract as `krun_import_worker_kernel_cow_anchor_v1`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn krun_import_worker_kernel_cow_anchor_pmd_v1(
+    donor_pidfd: i32,
+    ranges: *const KrunWorkerCowRangeV1,
+    range_count: usize,
+    uid: u32,
+    gid: u32,
+) -> i32 {
+    // SAFETY: the caller provides the exact held donor and readable ranges.
+    unsafe { import_worker_anchor(donor_pidfd, ranges, range_count, uid, gid, true) }
+}
+
+unsafe fn import_worker_anchor(
+    donor_pidfd: i32,
+    ranges: *const KrunWorkerCowRangeV1,
+    range_count: usize,
+    uid: u32,
+    gid: u32,
+    pmd: bool,
+) -> i32 {
     clear_last_error();
     if donor_pidfd < 0 {
         return -libc::EINVAL;
@@ -173,7 +208,7 @@ pub unsafe extern "C" fn krun_import_worker_kernel_cow_anchor_v1(
         return -libc::EBUSY;
     }
     // SAFETY: the caller proves the exact held donor and bootstrap scope.
-    match unsafe { import_anchor_for_worker(donor, &layout, uid, gid) } {
+    match unsafe { import_anchor_for_worker(donor, &layout, uid, gid, pmd) } {
         Ok(anchor) => {
             *retained = Some(anchor);
             0

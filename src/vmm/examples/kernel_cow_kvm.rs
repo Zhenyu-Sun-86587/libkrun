@@ -585,7 +585,7 @@ mod smoke {
             // SAFETY: this disposable bootstrap deliberately passes a
             // non-pidfd. The kernel rejects it before examining any source.
             let result = unsafe {
-                import_for_worker(bad, &layout(), TARGET_UID, TARGET_UID, Some(KVM_GROUP))
+                import_for_worker(bad, &layout(), TARGET_UID, TARGET_UID, Some(KVM_GROUP), false)
             };
             assert!(result.is_err());
             assert_worker_drop(raw_fd, TARGET_UID);
@@ -635,7 +635,7 @@ mod smoke {
             // SAFETY: exact source is the held, fixture-owned donor. This is the
             // single-threaded final target before it opens its own KVM handle.
             let memory = unsafe {
-                import_for_worker(donor, &layout, TARGET_UID, TARGET_UID, Some(KVM_GROUP))
+                import_for_worker(donor, &layout, TARGET_UID, TARGET_UID, Some(KVM_GROUP), false)
             }
             .unwrap();
             assert_worker_drop(raw_fd, TARGET_UID);
@@ -652,7 +652,7 @@ mod smoke {
             let layout = RamLayout::new(ranges).unwrap();
             // SAFETY: the fixture owns this donor and leaves it held until ready.
             let anchor =
-                unsafe { import_anchor_for_worker(donor, &layout, ANCHOR_UID, ANCHOR_UID) }
+                unsafe { import_anchor_for_worker(donor, &layout, ANCHOR_UID, ANCHOR_UID, false) }
                     .unwrap();
             assert_worker_drop(raw_fd, ANCHOR_UID);
             assert_cow_denied_in_guest_runtime();

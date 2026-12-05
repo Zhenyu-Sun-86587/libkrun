@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Anonymous 4 KiB RAM for the Linux/x86_64 Worker CoW ABI.
+//! Anonymous RAM for the Linux/x86_64 Worker CoW ABI and its opt-in PMD extension.
 //!
 //! This module owns only the RAM mapping. Callers must separately capture and
 //! restore CPU, device and disk state, and hold all Guest RAM writers during
@@ -22,6 +22,8 @@ const LAYOUT_SHA256: &str = "03e38c51fd9ac381993e22a9e9116060a0d867f39da57de3b71
 const QUERY: libc::c_uint = 0;
 const IMPORT: libc::c_uint = 1;
 const REQUIRED_FEATURES: u32 = 0b11; // Strict no copy and private anonymous 4 KiB memory.
+const PMD_THP: u32 = 1 << 2;
+const PMD_SIZE: usize = 2 << 20;
 const PAGE: usize = 4096;
 const HOST_BASE: usize = 0x4000_0000_0000;
 const HOST_LIMIT: usize = 0x4800_0000_0000;
@@ -59,7 +61,11 @@ fn unsupported(message: &'static str) -> io::Error {
 /// One exact kernel build contract. The syscall number is discovered rather
 /// than invoked on the basis of a Linux version or a caller-supplied number.
 #[derive(Clone, Copy)]
-pub struct KernelCow(libc::c_long);
+pub struct KernelCow {
+    nr: libc::c_long,
+    features: u32,
+    pmd: bool,
+}
 
 impl KernelCow {
     pub fn probe() -> io::Result<Self> {
@@ -105,13 +111,22 @@ impl KernelCow {
         {
             return Err(unsupported("incompatible Worker CoW QUERY response"));
         }
-        Ok(Self(nr))
+        Ok(Self { nr, features: reply.features, pmd: false })
+    }
+
+    pub fn with_pmd(mut self, pmd: bool) -> io::Result<Self> {
+        if pmd && self.features & PMD_THP == 0 {
+            return Err(unsupported("the Worker kernel lacks the PMD CoW extension"));
+        }
+        self.pmd = pmd;
+        Ok(self)
     }
 
     /// Allocate a fresh, fixed-address anonymous RAM topology for a potential
     /// source VMM. Every entry is an entire VMA with a gap on either side.
     pub fn allocate(&self, layout: &RamLayout) -> io::Result<GuestMemoryMmap> {
-        assemble(layout, |range| Mapping::reserve(range, RAM_PROT))
+        crate::ram_policy::require_process_ksm_disabled().map_err(unsupported)?;
+        assemble(&layout.with_pmd(self.pmd)?, |range| Mapping::reserve(range, RAM_PROT, self.pmd))
     }
 
     /// Import an already held source into this same process. Each completed
@@ -140,11 +155,12 @@ impl KernelCow {
         layout: &RamLayout,
         protection: libc::c_int,
     ) -> io::Result<GuestMemoryMmap> {
-        assemble(layout, |range| {
-            let mut mapping = Mapping::reserve(range, libc::PROT_NONE)?;
+        crate::ram_policy::require_process_ksm_disabled().map_err(unsupported)?;
+        assemble(&layout.with_pmd(self.pmd)?, |range| {
+            let mut mapping = Mapping::reserve(range, libc::PROT_NONE, self.pmd)?;
             let request = Import {
                 source_pidfd: donor.as_raw_fd(),
-                flags: 0,
+                flags: if self.pmd { PMD_THP } else { 0 },
                 address: range.host as u64,
                 length: range.length as u64,
                 reserved: [0; 4],
@@ -152,7 +168,7 @@ impl KernelCow {
             // SAFETY: the caller owns the held donor, the pidfd remains valid,
             // and the exact destination belongs exclusively to mapping.
             let status =
-                unsafe { libc::syscall(self.0, IMPORT, &raw const request, size_of::<Import>()) };
+                unsafe { libc::syscall(self.nr, IMPORT, &raw const request, size_of::<Import>()) };
             syscall_result(status)?;
             // Set the final protections through the normal VM path so the
             // imported CoW PTEs stay intact, including for an RO donor.
@@ -181,7 +197,7 @@ impl KernelCow {
             instruction(
                 libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
                 1,
-                self.0 as u32,
+                self.nr as u32,
             ),
             instruction(
                 libc::BPF_RET | libc::BPF_K,
@@ -308,9 +324,10 @@ pub unsafe fn import_for_worker(
     target_uid: libc::uid_t,
     target_gid: libc::gid_t,
     kvm_group: Option<libc::gid_t>,
+    pmd: bool,
 ) -> io::Result<PreparedRam> {
     // SAFETY: the caller proves the exact held donor and bootstrap scope.
-    unsafe { import_and_drop(donor, layout, target_uid, target_gid, kvm_group, RAM_PROT) }
+    unsafe { import_and_drop(donor, layout, target_uid, target_gid, kvm_group, RAM_PROT, pmd) }
         .map(PreparedRam)
 }
 
@@ -325,9 +342,10 @@ pub unsafe fn import_anchor_for_worker(
     layout: &RamLayout,
     anchor_uid: libc::uid_t,
     anchor_gid: libc::gid_t,
+    pmd: bool,
 ) -> io::Result<ReadOnlyAnchor> {
     // SAFETY: the caller proves the exact held donor and bootstrap scope.
-    unsafe { import_and_drop(donor, layout, anchor_uid, anchor_gid, None, libc::PROT_READ) }
+    unsafe { import_and_drop(donor, layout, anchor_uid, anchor_gid, None, libc::PROT_READ, pmd) }
         .map(ReadOnlyAnchor)
 }
 
@@ -338,6 +356,7 @@ unsafe fn import_and_drop(
     target_gid: libc::gid_t,
     kvm_group: Option<libc::gid_t>,
     protection: libc::c_int,
+    pmd: bool,
 ) -> io::Result<GuestMemoryMmap> {
     if target_uid == 0 || target_gid == 0 || kvm_group == Some(0) {
         return Err(io::Error::new(
@@ -359,7 +378,7 @@ unsafe fn import_and_drop(
     const PTRACE: u32 = 1 << 19;
     const SET_IDS: u32 = (1 << 6) | (1 << 7);
     set_worker_capabilities(PTRACE, PTRACE | SET_IDS)?;
-    let prepared = KernelCow::probe().and_then(|kernel| {
+    let prepared = KernelCow::probe().and_then(|kernel| kernel.with_pmd(pmd)).and_then(|kernel| {
         // SAFETY: the caller is responsible for authentication and the held cut.
         unsafe { kernel.import_memory(donor.as_fd(), layout, protection) }
             .map(|memory| (kernel, memory))
@@ -509,6 +528,17 @@ pub struct RamLayout(Vec<Range>);
 
 impl RamLayout {
     pub fn new(regions: &[(GuestAddress, usize)]) -> io::Result<Self> {
+        Self::with_gap(regions, PAGE)
+    }
+
+    pub(crate) fn with_pmd(&self, pmd: bool) -> io::Result<Self> {
+        if !pmd {
+            return Ok(Self(self.0.clone()));
+        }
+        Self::with_gap(&self.regions().collect::<Vec<_>>(), PMD_SIZE)
+    }
+
+    fn with_gap(regions: &[(GuestAddress, usize)], gap: usize) -> io::Result<Self> {
         let invalid =
             || io::Error::new(io::ErrorKind::InvalidInput, "invalid fixed CoW RAM layout");
         if regions.is_empty() || regions.len() > MAX_RAM_REGIONS {
@@ -528,7 +558,7 @@ impl RamLayout {
             previous_end = gpa.checked_add(length as u64).ok_or_else(invalid)?;
             let host = HOST_BASE
                 .checked_add(gpa as usize)
-                .and_then(|base| base.checked_add(index * PAGE))
+                .and_then(|base| base.checked_add(index * gap))
                 .filter(|base| {
                     base.checked_add(length)
                         .is_some_and(|end| end <= HOST_LIMIT)
@@ -567,7 +597,7 @@ impl RamLayout {
             .map(|region| (region.start_addr(), region.len() as usize))
             .collect::<Vec<_>>();
         let layout = Self::new(&regions)?;
-        if !layout.matches(memory) {
+        if !layout.matches(memory) && !layout.with_pmd(true)?.matches(memory) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "source RAM does not match the fixed anonymous CoW profile",
@@ -599,7 +629,7 @@ struct Mapping {
 }
 
 impl Mapping {
-    fn reserve(range: Range, protection: libc::c_int) -> io::Result<Self> {
+    fn reserve(range: Range, protection: libc::c_int, pmd: bool) -> io::Result<Self> {
         // SAFETY: addresses come from the bounded profile, and NOREPLACE
         // forbids overwriting any existing mapping.
         let pointer = unsafe {
@@ -624,7 +654,8 @@ impl Mapping {
             return Err(unsupported("the Worker did not honor MAP_FIXED_NOREPLACE"));
         }
         // SAFETY: this freshly reserved mapping belongs exclusively to mapping.
-        if unsafe { libc::madvise(pointer, range.length, libc::MADV_NOHUGEPAGE) } != 0 {
+        let advice = if pmd { libc::MADV_HUGEPAGE } else { libc::MADV_NOHUGEPAGE };
+        if unsafe { libc::madvise(pointer, range.length, advice) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(mapping)
@@ -678,6 +709,22 @@ mod tests {
     }
 
     #[test]
+    fn pmd_import_is_opt_in_and_keeps_kvm_slot_offsets() {
+        let base = KernelCow { nr: 500, features: REQUIRED_FEATURES, pmd: false };
+        assert!(!base.with_pmd(false).unwrap().pmd);
+        assert!(base.with_pmd(true).is_err());
+        let extended = KernelCow { features: REQUIRED_FEATURES | PMD_THP, ..base };
+        assert!(!extended.with_pmd(false).unwrap().pmd);
+        assert!(extended.with_pmd(true).unwrap().pmd);
+        let layout = RamLayout::new(&[(GuestAddress(0), PAGE), (GuestAddress(PAGE as u64), PAGE)])
+            .unwrap().with_pmd(true).unwrap();
+        for range in &layout.0 {
+            assert_eq!(range.host % PMD_SIZE, range.guest.0 as usize % PMD_SIZE);
+        }
+        assert_eq!(layout.0[1].host - layout.0[0].host, PMD_SIZE + PAGE);
+    }
+
+    #[test]
     fn layout_validates_vm_boundaries_and_keeps_regions_separate() {
         let layout =
             RamLayout::new(&[(GuestAddress(0), PAGE), (GuestAddress(PAGE as u64), PAGE)]).unwrap();
@@ -692,14 +739,14 @@ mod tests {
     fn partial_allocation_drops_earlier_mappings() {
         let layout =
             RamLayout::new(&[(GuestAddress(0), PAGE), (GuestAddress(PAGE as u64), PAGE)]).unwrap();
-        let occupied = Mapping::reserve(layout.0[1], RAM_PROT).unwrap();
+        let occupied = Mapping::reserve(layout.0[1], RAM_PROT, false).unwrap();
         assert_eq!(
-            assemble(&layout, |range| Mapping::reserve(range, RAM_PROT))
+            assemble(&layout, |range| Mapping::reserve(range, RAM_PROT, false))
                 .unwrap_err()
                 .raw_os_error(),
             Some(libc::EEXIST)
         );
-        let again = Mapping::reserve(layout.0[0], RAM_PROT).unwrap();
+        let again = Mapping::reserve(layout.0[0], RAM_PROT, false).unwrap();
         drop((again, occupied));
     }
 
@@ -711,7 +758,7 @@ mod tests {
         ])
         .unwrap();
         let memory = assemble(&layout, |range| {
-            let mut mapping = Mapping::reserve(range, RAM_PROT)?;
+            let mut mapping = Mapping::reserve(range, RAM_PROT, false)?;
             let byte = if range.guest.raw_value() == 0x0400_0000 {
                 0x31
             } else {

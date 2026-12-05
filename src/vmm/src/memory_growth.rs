@@ -68,6 +68,7 @@ impl Vmm {
             );
             #[cfg(target_os = "linux")]
             {
+                self.ram_policy.apply_region(&region);
                 let context =
                     vstate::KvmContext::new().map_err(|e| format!("KVM capability check: {e}"))?;
                 self.vm

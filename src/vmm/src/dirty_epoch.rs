@@ -1134,6 +1134,7 @@ mod tests {
             layered_ram: None,
             layered_ram_needs_full_rebase: false,
             layered_device_regions: Vec::new(),
+            ram_policy: Default::default(),
             layered_exports: Vec::new(),
             ram_remap_failure: None,
             restore_incomplete: false,

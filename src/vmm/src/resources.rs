@@ -175,6 +175,8 @@ pub enum VsockConfig {
 /// held in the Vmm.
 #[derive(Default)]
 pub struct VmResources {
+    pub hugepage_2mb: bool,
+    pub trusted_memory_merge: bool,
     /// Reserve guest topology for adding CPUs after boot (Linux x86_64).
     pub live_cpu_growth: bool,
     /// Attach virtio-mem for adding RAM after boot (Linux x86_64).

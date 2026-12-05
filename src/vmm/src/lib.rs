@@ -26,6 +26,8 @@ mod host_network;
 pub mod dirty_epoch;
 #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
 pub mod kernel_cow;
+#[cfg(target_os = "linux")]
+mod ram_policy;
 pub use host_network::ABI_VERSION as HOST_NETWORK_ABI_VERSION;
 #[cfg(all(
     target_os = "linux",
@@ -543,6 +545,8 @@ pub struct Vmm {
     #[cfg(target_os = "linux")]
     layered_device_regions: Vec<u64>,
     #[cfg(target_os = "linux")]
+    ram_policy: ram_policy::RamPolicy,
+    #[cfg(target_os = "linux")]
     layered_exports: Vec<retained_fds::RetainedFiles>,
     #[cfg(target_os = "linux")]
     ram_remap_failure: Option<String>,
@@ -741,6 +745,8 @@ fn paused_vm_with_failed_ram_mapping_cannot_capture_or_rearm() {
         layered_ram: None,
         layered_ram_needs_full_rebase: false,
         layered_device_regions: Vec::new(),
+        #[cfg(target_os = "linux")]
+        ram_policy: Default::default(),
         layered_exports: Vec::new(),
         ram_remap_failure: Some("partial mapping installation".into()),
         restore_incomplete: false,
@@ -892,6 +898,13 @@ impl Vmm {
         self.capture_layered_ram_within(layered_restore::CompactLimits::DEFAULT)
     }
 
+    #[cfg(all(target_os = "linux", fork_continue_supported, feature = "blk"))]
+    fn rebase_native_memory(&self) -> std::io::Result<()> {
+        let result = snapshot::rebase_guest_memory_private(&self.guest_memory);
+        self.ram_policy.apply(&self.guest_memory, &self.layered_device_regions);
+        result
+    }
+
     #[cfg(target_os = "linux")]
     fn capture_layered_ram_within(
         &mut self,
@@ -930,6 +943,9 @@ impl Vmm {
                 )));
             }
         };
+        if remapped > 0 {
+            self.ram_policy.apply(&self.guest_memory, &self.layered_device_regions);
+        }
         self.layered_ram_needs_full_rebase = false;
         log::debug!(
             "captured layered RAM: full_rebase={full_rebase} copied_bytes={} remapped_extents={remapped} capture_us={} remap_us={}",
@@ -954,7 +970,7 @@ impl Vmm {
         if self.layered_ram.is_some() {
             return Ok(());
         }
-        let rebase = snapshot::rebase_guest_memory_private(&self.guest_memory);
+        let rebase = self.rebase_native_memory();
         // The rebase replaced every file-backed host mapping, including the
         // virtio-fs DAX windows the guest still has page-table entries for.
         // That holds when it fails after the remap too (the kernel refuses the
@@ -2360,7 +2376,7 @@ impl Vmm {
                 && !snapshot::guest_memory_backing_is_immutable(&self.guest_memory)
                     .map_err(|e| Error::Snapshot(format!("inspect added RAM: {e}")))?
             {
-                let rebase = snapshot::rebase_guest_memory_private(&self.guest_memory);
+                let rebase = self.rebase_native_memory();
                 self.mmio_device_manager.replay_fs_dax_maps();
                 rebase.map_err(|e| Error::Snapshot(format!("freeze added RAM: {e}")))?;
             }
@@ -2426,7 +2442,7 @@ impl Vmm {
                 && !nested
                 && !layered
                 && !adopt_layered
-                && let Err(error) = snapshot::rebase_guest_memory_private(&self.guest_memory)
+                && let Err(error) = self.rebase_native_memory()
             {
                 self.mmio_device_manager.replay_fs_dax_maps();
                 let rollback = self
