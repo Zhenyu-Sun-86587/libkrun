@@ -249,19 +249,43 @@ impl NetWorker {
     }
 
     fn process_rx_loop(&mut self, trigger: &str) {
-        loop {
+        const MAX_RX_REARM_ITERS: usize = 16;
+        let mut consecutive_no_progress = 0usize;
+        for _ in 0..MAX_RX_REARM_ITERS {
             if let Err(e) = self.rx_q.queue.disable_notification(&self.mem) {
                 error!("error disabling queue notifications: {e:?}");
             }
-            if let Err(e) = self.process_rx() {
-                log::error!("Failed to process rx: {e:?} (triggered by {trigger})");
-                break;
-            }
+            let made_progress = match self.process_rx() {
+                Ok(progress) => progress,
+                Err(e) => {
+                    log::error!("Failed to process rx: {e:?} (triggered by {trigger})");
+                    break;
+                }
+            };
             if !self.rx_has_deferred_frame {
                 break;
             }
+            if made_progress {
+                consecutive_no_progress = 0;
+            } else {
+                consecutive_no_progress += 1;
+            }
             match self.rx_q.queue.enable_notification(&self.mem) {
-                Ok(true) => continue,
+                Ok(true) => {
+                    // Allow one immediate recheck when the queue was empty before
+                    // enable_notification (guest may have published valid buffers in
+                    // the notification window). If a second consecutive iteration still
+                    // makes zero progress while avail_idx != next_avail, the queue head
+                    // is unconsumable/malformed — break back to epoll so stop/quiesce
+                    // cannot livelock.
+                    if consecutive_no_progress >= 2 {
+                        log::warn!(
+                            "rx queue made no progress despite pending avail entries ({trigger})"
+                        );
+                        break;
+                    }
+                    continue;
+                }
                 Ok(false) => break,
                 Err(e) => {
                     error!("error enabling queue notifications: {e:?}");
@@ -307,17 +331,27 @@ impl NetWorker {
         }
     }
 
-    fn process_rx(&mut self) -> result::Result<(), RxError> {
+    fn process_rx(&mut self) -> result::Result<bool, RxError> {
         let mut signal_queue = false;
+        let mut made_progress = false;
 
         // if we have a deferred frame we try to process it first,
         // if that is not possible, we don't continue processing other frames
         if self.rx_has_deferred_frame {
-            if self.write_frame_to_guest() {
-                self.rx_has_deferred_frame = false;
+            let (wrote, used_added) = self.write_frame_to_guest();
+            if used_added {
                 signal_queue = true;
+                made_progress = true;
+            }
+            if wrote {
+                self.rx_has_deferred_frame = false;
             } else {
-                return Ok(());
+                if signal_queue {
+                    self.interrupt
+                        .try_signal_used_queue()
+                        .map_err(RxError::DeviceError)?;
+                }
+                return Ok(made_progress);
             }
         }
 
@@ -325,14 +359,17 @@ impl NetWorker {
         let result = loop {
             match self.read_into_rx_frame_buf_from_backend() {
                 Ok(()) => {
-                    if self.write_frame_to_guest() {
+                    let (wrote, used_added) = self.write_frame_to_guest();
+                    if used_added {
                         signal_queue = true;
-                    } else {
+                        made_progress = true;
+                    }
+                    if !wrote {
                         self.rx_has_deferred_frame = true;
-                        break Ok(());
+                        break Ok(made_progress);
                     }
                 }
-                Err(ReadError::NothingRead) => break Ok(()),
+                Err(ReadError::NothingRead) => break Ok(made_progress),
                 Err(e @ ReadError::Internal(_)) => break Err(RxError::Backend(e)),
             }
         };
@@ -537,22 +574,26 @@ impl NetWorker {
         result
     }
 
-    // Copies a single frame from `self.rx_frame_buf` into the guest. In case of an error retries
-    // the operation if possible. Returns true if the operation was successfull.
-    fn write_frame_to_guest(&mut self) -> bool {
+    // Copies a single frame from `self.rx_frame_buf` into the guest. In case of an invalid
+    // descriptor chain, returns it to the used ring with length 0 and retries the next chain.
+    // Returns `(wrote_frame, used_added)` so callers can always signal used-ring progress.
+    fn write_frame_to_guest(&mut self) -> (bool, bool) {
+        let mut used_added = false;
         let max_iterations = self.rx_q.queue.actual_size();
         for _ in 0..max_iterations {
             match self.write_frame_to_guest_impl() {
-                Ok(()) => return true,
-                Err(FrontendError::EmptyQueue) => return false,
+                Ok(()) => return (true, true),
+                Err(FrontendError::EmptyQueue) | Err(FrontendError::QueueError(_)) => {
+                    return (false, used_added);
+                }
                 Err(_) => {
-                    // retry
+                    used_added = true;
                     continue;
                 }
             }
         }
 
-        false
+        (false, used_added)
     }
 
     /// Fills self.rx_frame_buf with an ethernet frame from backend and prepends virtio_net_hdr to it
@@ -742,5 +783,166 @@ mod tests {
         assert!(worker.process_tx().is_ok());
         assert_eq!(tx.used.idx.get(), 4);
         assert_eq!(tx.used.ring[3].get().id, 3);
+    }
+
+    struct ScriptedRxBackend(std::collections::VecDeque<Vec<u8>>);
+
+    impl NetBackend for ScriptedRxBackend {
+        fn read_frame(&mut self, buf: &mut [u8]) -> Result<usize, ReadError> {
+            let Some(frame) = self.0.pop_front() else {
+                return Err(ReadError::NothingRead);
+            };
+            buf[..frame.len()].copy_from_slice(&frame);
+            Ok(frame.len())
+        }
+
+        fn write_frame(&mut self, _hdr_len: usize, _buf: &mut [u8]) -> Result<(), WriteError> {
+            Ok(())
+        }
+
+        fn has_unfinished_write(&self) -> bool {
+            false
+        }
+
+        fn try_finish_write(&mut self, _hdr_len: usize, _buf: &[u8]) -> Result<(), WriteError> {
+            Ok(())
+        }
+
+        fn raw_socket_fd(&self) -> RawFd {
+            unreachable!("driven synchronously")
+        }
+    }
+
+    #[test]
+    fn deferred_only_rx_frame_signals_used_queue_interrupt() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let rx = VirtQueue::new(GuestAddress(0x1000), &mem, 8);
+        let tx = VirtQueue::new(GuestAddress(0x4000), &mem, 8);
+        let queue = |ring: &VirtQueue| {
+            let mut q = ring.create_queue();
+            q.set_event_idx(true);
+            DeviceQueue::new(q, Arc::new(EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap()))
+        };
+        let (ours, _peer) =
+            socket2::Socket::pair(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        let interrupt =
+            InterruptTransport::new(DummyIrqChip::new().into(), "net RX deferred test".into())
+                .unwrap();
+        let mut worker = NetWorker::new(
+            queue(&rx),
+            queue(&tx),
+            interrupt.clone(),
+            mem.clone(),
+            0,
+            VirtioNetBackend::UnixstreamFd(ours.into_raw_fd()),
+            EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
+        )
+        .unwrap();
+        let frame = vec![0x42u8; VNET_HDR_LEN + 16];
+        worker.backend = Box::new(ScriptedRxBackend(std::collections::VecDeque::from([frame])));
+
+        // First backend read defers because RX queue has no buffers yet.
+        worker.process_backend_socket_readable();
+        assert!(worker.rx_has_deferred_frame);
+        assert_eq!(rx.used.idx.get(), 0);
+        assert_eq!(interrupt.status().load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Guest publishes one writable RX buffer; deferred frame must flush and raise IRQ.
+        rx.dtable[0].set(0x10000, 128, 2 /* VIRTQ_DESC_F_WRITE */, 0);
+        rx.avail.ring[0].set(0);
+        rx.avail.idx.set(1);
+        worker.rx_q.event.write(1).unwrap();
+        worker.process_rx_queue_event();
+
+        assert!(!worker.rx_has_deferred_frame);
+        assert_eq!(rx.used.idx.get(), 1);
+        assert_ne!(
+            interrupt.status().load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[test]
+    fn malformed_rx_queue_with_deferred_frame_does_not_livelock_and_stops() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let rx = VirtQueue::new(GuestAddress(0x1000), &mem, 8);
+        let tx = VirtQueue::new(GuestAddress(0x4000), &mem, 8);
+        let queue = |ring: &VirtQueue| {
+            let mut q = ring.create_queue();
+            q.set_event_idx(true);
+            DeviceQueue::new(q, Arc::new(EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap()))
+        };
+        let (ours, _peer) =
+            socket2::Socket::pair(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        let stop = EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap();
+        let mut worker = NetWorker::new(
+            queue(&rx),
+            queue(&tx),
+            InterruptTransport::new(DummyIrqChip::new().into(), "net RX bad queue test".into())
+                .unwrap(),
+            mem.clone(),
+            0,
+            VirtioNetBackend::UnixstreamFd(ours.into_raw_fd()),
+            stop.try_clone().unwrap(),
+        )
+        .unwrap();
+
+        // Point avail ring at an out-of-range descriptor index (>= queue size 8)
+        // so avail_idx != next_avail while Queue::pop() returns None.
+        rx.avail.ring[0].set(99);
+        rx.avail.idx.set(1);
+        worker.rx_frame_buf[..VNET_HDR_LEN + 8].fill(0x55);
+        worker.rx_frame_buf_len = VNET_HDR_LEN + 8;
+        worker.rx_has_deferred_frame = true;
+
+        worker.process_rx_loop("test");
+        assert!(worker.rx_has_deferred_frame);
+
+        stop.write(1).unwrap();
+        let _worker = worker.run().join().unwrap();
+    }
+
+    #[test]
+    fn invalid_rx_descriptor_returned_as_zero_len_signals_used_queue() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let rx = VirtQueue::new(GuestAddress(0x1000), &mem, 8);
+        let tx = VirtQueue::new(GuestAddress(0x4000), &mem, 8);
+        let queue = |ring: &VirtQueue| {
+            DeviceQueue::new(
+                ring.create_queue(),
+                Arc::new(EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap()),
+            )
+        };
+        let (ours, _peer) =
+            socket2::Socket::pair(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        let interrupt =
+            InterruptTransport::new(DummyIrqChip::new().into(), "net RX invalid desc test".into())
+                .unwrap();
+        let mut worker = NetWorker::new(
+            queue(&rx),
+            queue(&tx),
+            interrupt.clone(),
+            mem.clone(),
+            0,
+            VirtioNetBackend::UnixstreamFd(ours.into_raw_fd()),
+            EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
+        )
+        .unwrap();
+        let frame = vec![0x33u8; VNET_HDR_LEN + 16];
+        worker.backend = Box::new(ScriptedRxBackend(std::collections::VecDeque::from([frame])));
+
+        // Read-only RX descriptor (flags = 0, missing VIRTQ_DESC_F_WRITE).
+        rx.dtable[0].set(0x10000, 128, 0, 0);
+        rx.avail.ring[0].set(0);
+        rx.avail.idx.set(1);
+
+        worker.process_backend_socket_readable();
+        assert!(worker.rx_has_deferred_frame);
+        assert_eq!(rx.used.idx.get(), 1);
+        assert_eq!(rx.used.ring[0].get().len, 0);
+        assert_ne!(
+            interrupt.status().load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 }
