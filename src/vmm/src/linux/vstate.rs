@@ -3102,6 +3102,12 @@ impl Vcpu {
         Ok(())
     }
 
+    #[inline]
+    fn trace_mmio() -> bool {
+        static TRACE_MMIO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *TRACE_MMIO.get_or_init(|| std::env::var_os("SMOLVM_TRACE_MMIO").is_some())
+    }
+
     /// Runs the vCPU in KVM context and handles the kvm exit reason.
     ///
     /// Returns error or enum specifying whether emulation was handled or interrupted.
@@ -3191,7 +3197,7 @@ impl Vcpu {
                     }
                 }
                 VcpuExit::MmioRead(addr, data) => {
-                    if std::env::var_os("SMOLVM_TRACE_MMIO").is_some() {
+                    if Self::trace_mmio() {
                         eprintln!("[mmio] R {addr:#x} len={}", data.len());
                     }
                     if let Some(ref mmio_bus) = self.mmio_bus {
@@ -3200,7 +3206,7 @@ impl Vcpu {
                     Ok(VcpuEmulation::Handled)
                 }
                 VcpuExit::MmioWrite(addr, data) => {
-                    if std::env::var_os("SMOLVM_TRACE_MMIO").is_some() {
+                    if Self::trace_mmio() {
                         eprintln!("[mmio] W {addr:#x} len={}", data.len());
                     }
                     if let Some(ref mmio_bus) = self.mmio_bus {

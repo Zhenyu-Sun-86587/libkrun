@@ -248,19 +248,34 @@ impl NetWorker {
         }
     }
 
+    fn process_rx_loop(&mut self, trigger: &str) {
+        loop {
+            if let Err(e) = self.rx_q.queue.disable_notification(&self.mem) {
+                error!("error disabling queue notifications: {e:?}");
+            }
+            if let Err(e) = self.process_rx() {
+                log::error!("Failed to process rx: {e:?} (triggered by {trigger})");
+                break;
+            }
+            if !self.rx_has_deferred_frame {
+                break;
+            }
+            match self.rx_q.queue.enable_notification(&self.mem) {
+                Ok(true) => continue,
+                Ok(false) => break,
+                Err(e) => {
+                    error!("error enabling queue notifications: {e:?}");
+                    break;
+                }
+            }
+        }
+    }
+
     pub(crate) fn process_rx_queue_event(&mut self) {
         if let Err(e) = self.rx_q.event.read() {
             log::error!("Failed to get rx event from queue: {e:?}");
         }
-        if let Err(e) = self.rx_q.queue.disable_notification(&self.mem) {
-            error!("error disabling queue notifications: {e:?}");
-        }
-        if let Err(e) = self.process_rx() {
-            log::error!("Failed to process rx: {e:?} (triggered by queue event)")
-        };
-        if let Err(e) = self.rx_q.queue.enable_notification(&self.mem) {
-            error!("error disabling queue notifications: {e:?}");
-        }
+        self.process_rx_loop("queue event");
     }
 
     pub(crate) fn process_tx_queue_event(&mut self) {
@@ -273,15 +288,7 @@ impl NetWorker {
     }
 
     pub(crate) fn process_backend_socket_readable(&mut self) {
-        if let Err(e) = self.rx_q.queue.enable_notification(&self.mem) {
-            error!("error disabling queue notifications: {e:?}");
-        }
-        if let Err(e) = self.process_rx() {
-            log::error!("Failed to process rx: {e:?} (triggered by backend socket readable)");
-        };
-        if let Err(e) = self.rx_q.queue.disable_notification(&self.mem) {
-            error!("error disabling queue notifications: {e:?}");
-        }
+        self.process_rx_loop("backend socket readable");
     }
 
     pub(crate) fn process_backend_socket_writeable(&mut self) {
@@ -301,17 +308,18 @@ impl NetWorker {
     }
 
     fn process_rx(&mut self) -> result::Result<(), RxError> {
+        let mut signal_queue = false;
+
         // if we have a deferred frame we try to process it first,
         // if that is not possible, we don't continue processing other frames
         if self.rx_has_deferred_frame {
             if self.write_frame_to_guest() {
                 self.rx_has_deferred_frame = false;
+                signal_queue = true;
             } else {
                 return Ok(());
             }
         }
-
-        let mut signal_queue = false;
 
         // Read as many frames as possible.
         let result = loop {
@@ -536,10 +544,7 @@ impl NetWorker {
         for _ in 0..max_iterations {
             match self.write_frame_to_guest_impl() {
                 Ok(()) => return true,
-                Err(FrontendError::EmptyQueue) => {
-                    // retry
-                    continue;
-                }
+                Err(FrontendError::EmptyQueue) => return false,
                 Err(_) => {
                     // retry
                     continue;
