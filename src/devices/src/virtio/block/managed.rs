@@ -15,7 +15,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ManagedAttachment {
     pub attachment_id: String,
     pub device_id: String,
@@ -277,13 +277,20 @@ impl Block {
     }
 
     /// Hot-attach a Worker-authorized managed volume into an empty dormant hotplug slot.
+    /// Idempotent if the exact same `ManagedAttachment` is already installed in this slot.
     pub fn hotplug_attach_managed(
         &mut self,
         attachment: ManagedAttachment,
         layers: Vec<ManagedLayer>,
         floor: Option<StorageFloor>,
     ) -> io::Result<()> {
-        if !self.is_empty_hotplug_slot() {
+        if !self.hotplug_slot {
+            return Err(invalid("block device is not a hotplug slot"));
+        }
+        if let Some(current) = self.managed_disk.as_ref() {
+            if current.attachment == attachment {
+                return Ok(());
+            }
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("block '{}' is not an empty hotplug slot", self.id),
@@ -305,7 +312,7 @@ impl Block {
             || self.snapshot_error.is_some()
         {
             return Err(io::Error::other(format!(
-                "block '{}' must be activated and running for live hotplug attach",
+                "block '{}' must be activated and healthy for live hotplug attach",
                 self.id
             )));
         }
@@ -320,9 +327,8 @@ impl Block {
         let sectors = disk.nsectors();
 
         self.quiesce_worker();
-        if let Some(error) = self.snapshot_error.take() {
-            self.rearm_worker();
-            return Err(io::Error::other(error));
+        if let Some(error) = self.snapshot_error.as_deref() {
+            return Err(io::Error::other(error.to_owned()));
         }
         let Some(worker) = self.quiesced_worker.as_mut() else {
             return Err(io::Error::other(format!(
@@ -344,16 +350,17 @@ impl Block {
 
     /// Hot-detach the currently installed managed volume from a hotplug slot,
     /// flushing buffered writes, closing all backing FDs, and shrinking capacity to 0.
+    /// Returns `Ok(None)` idempotently if the hotplug slot is already empty.
     pub fn hotplug_detach_managed(
         &mut self,
         expected_attachment_id: &str,
-    ) -> io::Result<ManagedAttachment> {
+    ) -> io::Result<Option<ManagedAttachment>> {
         if !self.hotplug_slot {
             return Err(invalid("block device is not a hotplug slot"));
         }
-        let current = self.managed_disk.as_ref().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "hotplug slot is already empty")
-        })?;
+        let Some(current) = self.managed_disk.as_ref() else {
+            return Ok(None);
+        };
         if current.attachment.attachment_id != expected_attachment_id {
             return Err(invalid(
                 "hotplug detach attachment ID does not match installed disk",
@@ -364,14 +371,13 @@ impl Block {
             || self.snapshot_error.is_some()
         {
             return Err(io::Error::other(format!(
-                "block '{}' must be activated and running for live hotplug detach",
+                "block '{}' must be activated and healthy for live hotplug detach",
                 self.id
             )));
         }
         self.quiesce_worker();
-        if let Some(error) = self.snapshot_error.take() {
-            self.rearm_worker();
-            return Err(io::Error::other(error));
+        if let Some(error) = self.snapshot_error.as_deref() {
+            return Err(io::Error::other(error.to_owned()));
         }
         if !self.is_read_only() && self.cache_type == CacheType::Writeback {
             if let Err(error) = self.disk_image.flush() {
@@ -412,7 +418,7 @@ impl Block {
         if let DeviceState::Activated(_, ref interrupt) = self.device_state {
             interrupt.signal_config_change();
         }
-        Ok(removed)
+        Ok(Some(removed))
     }
 
     pub fn managed_attachment(&self) -> Option<&ManagedAttachment> {

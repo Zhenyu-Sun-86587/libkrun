@@ -75,22 +75,37 @@ impl Vmm {
         {
             return Err("EBUSY live block hotplug requires a running unheld VMM".into());
         }
-        self.mmio_device_manager.hotplug_attach_block(target, floor)
+        // Briefly pause vCPUs so no guest producer can continuously refill the
+        // virtqueue while the block worker drains and swaps its backing disk.
+        self.pause()
+            .map_err(|error| format!("EIO pause vcpus for hotplug attach: {error}"))?;
+        let result = self.mmio_device_manager.hotplug_attach_block(target, floor);
+        if let Err(resume_err) = self.resume() {
+            return Err(format!("EIO resume vcpus after hotplug attach: {resume_err}"));
+        }
+        result
     }
 
     pub fn hotplug_detach_managed_block(
         &mut self,
         device_id: &str,
         expected_attachment_id: &str,
-    ) -> Result<ManagedAttachment, String> {
+    ) -> Result<Option<ManagedAttachment>, String> {
         if !matches!(self.run_state, VmmRunState::Running)
             || self.devices_quiesced
             || self.deep_control_holds_vmm()
         {
             return Err("EBUSY live block hotplug requires a running unheld VMM".into());
         }
-        self.mmio_device_manager
-            .hotplug_detach_block(device_id, expected_attachment_id)
+        self.pause()
+            .map_err(|error| format!("EIO pause vcpus for hotplug detach: {error}"))?;
+        let result = self
+            .mmio_device_manager
+            .hotplug_detach_block(device_id, expected_attachment_id);
+        if let Err(resume_err) = self.resume() {
+            return Err(format!("EIO resume vcpus after hotplug detach: {resume_err}"));
+        }
+        result
     }
 
     pub fn pivot_managed_blocks_held(

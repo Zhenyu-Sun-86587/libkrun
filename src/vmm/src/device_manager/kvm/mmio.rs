@@ -867,6 +867,11 @@ impl MMIODeviceManager {
                 continue;
             };
             if block.id() == &target.attachment.device_id {
+                if block.is_hotplug_slot()
+                    && block.managed_attachment() == Some(&target.attachment)
+                {
+                    return Ok(target.attachment);
+                }
                 if !block.is_empty_hotplug_slot() {
                     return Err(format!(
                         "EBUSY block '{}' is not an empty hotplug slot",
@@ -946,7 +951,7 @@ impl MMIODeviceManager {
         &self,
         device_id: &str,
         expected_attachment_id: &str,
-    ) -> std::result::Result<devices::virtio::block::managed::ManagedAttachment, String> {
+    ) -> std::result::Result<Option<devices::virtio::block::managed::ManagedAttachment>, String> {
         for device in &self.virtio_devices {
             let mut guard = device.lock().unwrap();
             let Some(block) = guard.as_mut_any().downcast_mut::<devices::virtio::Block>() else {

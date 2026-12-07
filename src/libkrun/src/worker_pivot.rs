@@ -1161,7 +1161,10 @@ impl Controller {
             .lock()
             .unwrap()
             .hotplug_detach_managed_block(&cmd.device_id, &cmd.attachment_id)?;
-        Ok(format!("OK {}\n", json!({ "attachment": detached })))
+        Ok(format!(
+            "OK {}\n",
+            json!({ "attachment": detached, "already_empty": detached.is_none() })
+        ))
     }
 
     pub(super) fn blocks_release(&self, verb: &str, arguments: &str) -> bool {
