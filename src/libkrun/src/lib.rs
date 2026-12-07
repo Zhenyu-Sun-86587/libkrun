@@ -2031,7 +2031,7 @@ fn build_restore_ctx_with_memory_mode(
     })
 }
 
-const MAX_CONTROL_COMMAND_BYTES: usize = 4096;
+const MAX_CONTROL_COMMAND_BYTES: usize = 16384;
 
 fn read_control_command<R: std::io::Read>(reader: &mut R) -> std::io::Result<Vec<u8>> {
     let mut command = Vec::with_capacity(256);
@@ -2135,7 +2135,8 @@ fn handle_control_stream(
             if (verb.starts_with("CAPTURE_")
                 || verb.starts_with("STANDBY_")
                 || verb.starts_with("GUEST_GATE_")
-                || verb.starts_with("PRECOPY_"))
+                || verb.starts_with("PRECOPY_")
+                || verb.starts_with("BLOCK_HOTPLUG_"))
                 && !vmm::retained_fds::local_control_peer(&stream)
             {
                 let _ = stream.write_all(b"ERR EPERM untrusted native control peer\n");
@@ -2147,7 +2148,9 @@ fn handle_control_stream(
                 feature = "blk",
                 not(feature = "tee")
             ))]
-            if (verb.starts_with("CAPTURE_KERNEL_") || matches!(verb.as_str(), "STANDBY_FORK_ENTER" | "STANDBY_WAKE_WAIT" | "GUEST_GATE_WAIT"))
+            if (verb.starts_with("CAPTURE_KERNEL_")
+                || verb.starts_with("BLOCK_HOTPLUG_")
+                || matches!(verb.as_str(), "STANDBY_FORK_ENTER" | "STANDBY_WAKE_WAIT" | "GUEST_GATE_WAIT"))
                 && !vmm::retained_fds::worker_recovery_peer(&stream)
             {
                 let _ = stream.write_all(b"ERR EPERM capture requires the Worker control peer\n");
@@ -2204,6 +2207,26 @@ fn handle_control_stream(
                 "CAPTURE_BLOCK_PIVOT" | "CAPTURE_BLOCK_PIVOT_ABORT" => worker_pivot
                     .ok_or_else(|| "ENOTSUP Worker block pivot was not configured".to_string())
                     .and_then(|controller| controller.run(&verb, _arg, vmm))
+                    .unwrap_or_else(|e| format!("ERR {e}\n")),
+                #[cfg(all(
+                    target_os = "linux",
+                    target_arch = "x86_64",
+                    feature = "blk",
+                    not(feature = "tee")
+                ))]
+                "BLOCK_HOTPLUG_ATTACH" => worker_pivot
+                    .ok_or_else(|| "ENOTSUP Worker block hotplug was not configured".to_string())
+                    .and_then(|controller| controller.hotplug_attach(&stream, _arg, vmm))
+                    .unwrap_or_else(|e| format!("ERR {e}\n")),
+                #[cfg(all(
+                    target_os = "linux",
+                    target_arch = "x86_64",
+                    feature = "blk",
+                    not(feature = "tee")
+                ))]
+                "BLOCK_HOTPLUG_DETACH" => worker_pivot
+                    .ok_or_else(|| "ENOTSUP Worker block hotplug was not configured".to_string())
+                    .and_then(|controller| controller.hotplug_detach(_arg, vmm))
                     .unwrap_or_else(|e| format!("ERR {e}\n")),
                 #[cfg(all(
                     target_os = "linux",
@@ -3032,6 +3055,13 @@ fn start_control_socket(
         not(feature = "tee")
     ))]
     worker_pivot: Option<worker_pivot::Config>,
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "blk",
+        not(feature = "tee")
+    ))]
+    managed_storage_floor: Option<devices::virtio::block::managed::StorageFloor>,
 ) -> std::io::Result<()> {
     let _ = std::fs::remove_file(&path);
     let address = utils::SocketPath::new(&path)?;
@@ -3046,7 +3076,8 @@ fn start_control_socket(
                 feature = "blk",
                 not(feature = "tee")
             ))]
-            let mut worker_pivot = worker_pivot.map(worker_pivot::Controller::new);
+            let mut worker_pivot = worker_pivot
+                .map(|config| worker_pivot::Controller::new(config, managed_storage_floor));
             for stream in listener.incoming() {
                 match stream {
                     Ok(stream) => handle_control_stream(
@@ -7158,6 +7189,13 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
                 not(feature = "tee")
             ))]
             ctx_cfg.worker_pivot.take(),
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                feature = "blk",
+                not(feature = "tee")
+            ))]
+            ctx_cfg.managed_storage_floor,
         ) {
             error!("Unable to start control socket: {e}");
             return -libc::EINVAL;

@@ -230,10 +230,14 @@ impl Vmm {
         for dev in self.mmio_device_manager.capture_inventory()? {
             let block = if dev.virtio_type == TYPE_BLOCK {
                 let spec = dev.block.ok_or("missing managed block")?;
-                let a = spec
-                    .managed_attachment
-                    .ok_or("unmanaged block in parked identity profile")?;
-                parked_block_binding(&a, spec.read_only, spec.capacity_bytes)?
+                if spec.hotplug_slot && spec.managed_attachment.is_none() {
+                    json!(["hotplug-empty", spec.read_only])
+                } else {
+                    let a = spec
+                        .managed_attachment
+                        .ok_or("unmanaged block in parked identity profile")?;
+                    parked_block_binding(&a, spec.read_only, spec.capacity_bytes)?
+                }
             } else if let Some((tap, profile)) = dev.tap {
                 if dev.device_id != tap.device_id {
                     return Err("registered TAP has a different stable id".into());

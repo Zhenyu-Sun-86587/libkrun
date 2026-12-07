@@ -1,7 +1,7 @@
 //! Linux VMM-side held block transitions. The VMM itself owns the Worker peer.
 
 use devices::virtio::block::ImageType;
-use devices::virtio::block::managed::{ManagedAttachment, ManagedLayer};
+use devices::virtio::block::managed::{ManagedAttachment, ManagedLayer, StorageFloor};
 use devices::virtio::block::range::ManagedRange;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -145,7 +145,7 @@ impl PreparedStatePoint {
     ) -> Result<(), String> {
         for device in &resources.block.list {
             let block = device.lock().unwrap();
-            if !block.is_read_only() {
+            if !block.is_read_only() || block.is_empty_hotplug_slot() {
                 continue;
             }
             let attachment = block
@@ -812,6 +812,57 @@ fn receive(socket: RawFd) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
     Ok((body, descriptors))
 }
 
+fn receive_fds(socket: RawFd) -> io::Result<(u8, Vec<OwnedFd>)> {
+    let mut marker = [0u8; 1];
+    let mut iov = libc::iovec {
+        iov_base: marker.as_mut_ptr().cast(),
+        iov_len: marker.len(),
+    };
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &mut iov;
+    message.msg_iovlen = 1;
+    let size = control_space(MAX_FDS);
+    let mut ancillary = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+    message.msg_control = ancillary.as_mut_ptr().cast();
+    message.msg_controllen = size;
+    let received = unsafe { libc::recvmsg(socket, &mut message, libc::MSG_CMSG_CLOEXEC) };
+    if received < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut descriptors = Vec::new();
+    let mut unexpected = false;
+    unsafe {
+        let mut header = libc::CMSG_FIRSTHDR(&message);
+        while !header.is_null() {
+            if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
+                let count = ((*header)
+                    .cmsg_len
+                    .saturating_sub(libc::CMSG_LEN(0) as usize))
+                    / std::mem::size_of::<RawFd>();
+                for index in 0..count {
+                    descriptors.push(OwnedFd::from_raw_fd(
+                        libc::CMSG_DATA(header).cast::<RawFd>().add(index).read(),
+                    ));
+                }
+            } else {
+                unexpected = true;
+            }
+            header = libc::CMSG_NXTHDR(&message, header);
+        }
+    }
+    if received != 1
+        || unexpected
+        || message.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
+        || descriptors.len() > MAX_FDS
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid hotplug descriptor transfer",
+        ));
+    }
+    Ok((marker[0], descriptors))
+}
+
 fn transact(
     config: &Config,
     method: &str,
@@ -899,14 +950,218 @@ struct Held {
     phase: Phase,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HotplugDetachCommand {
+    attachment_id: String,
+    device_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HotplugOffer {
+    attachment_id: String,
+    device_id: String,
+    volume_id: String,
+    generation_id: String,
+    writable_head_id: Option<String>,
+    grant_id: Option<String>,
+    execution_epoch: u64,
+    capacity_bytes: u64,
+    layers: Vec<Layer>,
+    fd_table: Vec<Entry>,
+    #[serde(default)]
+    bucket_ranges: BTreeMap<String, u64>,
+}
+
 pub(super) struct Controller {
     config: Config,
+    floor: Option<StorageFloor>,
     held: Option<Held>,
 }
 
 impl Controller {
-    pub(super) fn new(config: Config) -> Self {
-        Self { config, held: None }
+    pub(super) fn new(config: Config, floor: Option<StorageFloor>) -> Self {
+        Self {
+            config,
+            floor,
+            held: None,
+        }
+    }
+
+    pub(super) fn hotplug_attach(
+        &self,
+        stream: &UnixStream,
+        arguments: &str,
+        vmm: &Arc<Mutex<Vmm>>,
+    ) -> Result<String, String> {
+        let offer: HotplugOffer = serde_json::from_str(arguments)
+            .map_err(|_| "EINVAL malformed hotplug attach offer")?;
+        if !valid_id(&offer.attachment_id)
+            || !valid_id(&offer.device_id)
+            || !valid_id(&offer.volume_id)
+            || !valid_id(&offer.generation_id)
+            || offer.execution_epoch != self.config.execution_epoch
+            || offer.capacity_bytes == 0
+            || offer.layers.is_empty()
+            || offer.fd_table.is_empty()
+            || offer.fd_table.len() > MAX_FDS
+            || offer
+                .fd_table
+                .iter()
+                .enumerate()
+                .any(|(index, entry)| index != entry.index || !valid_id(&entry.resource_id))
+        {
+            return Err("EINVAL invalid hotplug attach offer metadata".into());
+        }
+        let writable = offer.writable_head_id.is_some();
+        if offer.grant_id.is_some() != writable {
+            return Err("EINVAL hotplug writable head and grant must match".into());
+        }
+        let (marker, fds) =
+            receive_fds(stream.as_raw_fd()).map_err(|e| format!("EIO receive hotplug fds: {e}"))?;
+        if marker != b'F' || fds.len() != offer.fd_table.len() {
+            return Err("EINVAL hotplug descriptor packet does not match fd_table".into());
+        }
+        let existing_grant = {
+            let guard = vmm.lock().unwrap();
+            if guard.deep_control_holds_vmm() {
+                return Err("EBUSY VMM is currently held".into());
+            }
+            let inventory = guard
+                .managed_block_inventory()
+                .map_err(|e| format!("EIO {e}"))?;
+            let mut grant = None;
+            for item in inventory {
+                if item.attachment.writable_head_id.is_some() {
+                    if let Some(ref g) = grant {
+                        if item.attachment.grant_id.as_ref() != Some(g) {
+                            return Err(
+                                "ESTALE managed blocks do not share a single writer grant".into(),
+                            );
+                        }
+                    } else {
+                        grant = item.attachment.grant_id.clone();
+                    }
+                }
+            }
+            grant
+        };
+        if writable
+            && existing_grant.is_some()
+            && offer.grant_id.as_ref() != existing_grant.as_ref()
+        {
+            return Err("ESTALE hotplug writer grant does not match execution grant".into());
+        }
+        let mut resources = BTreeMap::new();
+        let mut ranges = BTreeMap::new();
+        for (entry, file) in offer.fd_table.into_iter().zip(fds) {
+            if entry.role == "bucket_range" {
+                let bytes = offer
+                    .bucket_ranges
+                    .get(&entry.resource_id)
+                    .ok_or("EIO unexpected Worker range descriptor")?;
+                let range = ManagedRange::new(UnixStream::from(file), *bytes)
+                    .map_err(|error| error.to_string())?;
+                if ranges.insert(entry.resource_id, range).is_some() {
+                    return Err("EIO Worker returned duplicate range capability".into());
+                }
+                continue;
+            }
+            if resources
+                .insert(entry.resource_id, (entry.role, File::from(file)))
+                .is_some()
+            {
+                return Err("EIO Worker returned duplicate block capability".into());
+            }
+        }
+        let mut layers = Vec::with_capacity(offer.layers.len());
+        let mut used = HashSet::new();
+        let mut used_ranges = HashSet::new();
+        for (index, layer) in offer.layers.iter().enumerate() {
+            let expected_backing = offer.layers.get(index + 1).map(|next| &next.resource_id);
+            if layer.backing_id.as_ref() != expected_backing
+                || layer.capacity_bytes != offer.capacity_bytes
+            {
+                return Err("EIO Worker returned inconsistent hotplug backing chain".into());
+            }
+            let (role, file) = resources
+                .get(&layer.resource_id)
+                .ok_or("EIO missing Worker block capability")?;
+            let expected_role = if index == 0 && writable {
+                "block_writer"
+            } else {
+                "block_ancestor"
+            };
+            if role != expected_role {
+                return Err("EIO Worker hotplug block capability has the wrong role".into());
+            }
+            used.insert(layer.resource_id.clone());
+            let format = match layer.format.as_str() {
+                "raw" => ImageType::Raw,
+                "qcow2" => ImageType::Qcow2,
+                _ => return Err("EIO Worker returned an unsupported block format".into()),
+            };
+            let range = ranges.get(&layer.resource_id);
+            if let Some(range) = range {
+                if (index == 0 && writable)
+                    || file.metadata().map_err(|e| e.to_string())?.len() != range.size()
+                {
+                    return Err("EIO Worker range differs from its immutable backing".into());
+                }
+                used_ranges.insert(layer.resource_id.clone());
+            }
+            layers.push(ManagedLayer {
+                resource_id: layer.resource_id.clone(),
+                format,
+                file: file.try_clone().map_err(|e| e.to_string())?,
+                range: range.cloned(),
+            });
+        }
+        if used.len() != resources.len()
+            || used_ranges.len() != ranges.len()
+            || used_ranges.len() != offer.bucket_ranges.len()
+        {
+            return Err("EIO Worker returned unreferenced hotplug descriptors".into());
+        }
+        let attachment = ManagedAttachment {
+            attachment_id: offer.attachment_id,
+            device_id: offer.device_id,
+            role: "data".into(),
+            volume_id: offer.volume_id,
+            generation_id: offer.generation_id,
+            writable_head_id: offer.writable_head_id,
+            grant_id: offer.grant_id,
+            execution_epoch: offer.execution_epoch,
+            capacity_bytes: offer.capacity_bytes,
+            layers: offer
+                .layers
+                .into_iter()
+                .map(|layer| layer.resource_id)
+                .collect(),
+        };
+        let attached = vmm
+            .lock()
+            .unwrap()
+            .hotplug_attach_managed_block(ManagedBlockTarget { attachment, layers }, self.floor)?;
+        Ok(format!("OK {}\n", json!({ "attachment": attached })))
+    }
+
+    pub(super) fn hotplug_detach(
+        &self,
+        arguments: &str,
+        vmm: &Arc<Mutex<Vmm>>,
+    ) -> Result<String, String> {
+        let cmd: HotplugDetachCommand =
+            serde_json::from_str(arguments).map_err(|_| "EINVAL malformed hotplug detach command")?;
+        if !valid_id(&cmd.attachment_id) || !valid_id(&cmd.device_id) {
+            return Err("EINVAL invalid hotplug detach identifiers".into());
+        }
+        let detached = vmm
+            .lock()
+            .unwrap()
+            .hotplug_detach_managed_block(&cmd.device_id, &cmd.attachment_id)?;
+        Ok(format!("OK {}\n", json!({ "attachment": detached })))
     }
 
     pub(super) fn blocks_release(&self, verb: &str, arguments: &str) -> bool {

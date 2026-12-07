@@ -827,6 +827,9 @@ impl MMIODeviceManager {
         for device in &self.virtio_devices {
             let guard = device.lock().unwrap();
             if let Some(block) = guard.as_any().downcast_ref::<devices::virtio::Block>() {
+                if block.is_empty_hotplug_slot() {
+                    continue;
+                }
                 let attachment = block.managed_attachment().ok_or_else(|| {
                     ManagedBlockPivotError::Refused(format!(
                         "block '{}' is not managed",
@@ -844,6 +847,119 @@ impl MMIODeviceManager {
         }
         devices.sort_unstable_by(|a, b| a.attachment.device_id.cmp(&b.attachment.device_id));
         Ok(devices)
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "blk", not(feature = "tee")))]
+    pub(crate) fn hotplug_attach_block(
+        &self,
+        target: ManagedBlockTarget,
+        floor: Option<devices::virtio::block::managed::StorageFloor>,
+    ) -> std::result::Result<devices::virtio::block::managed::ManagedAttachment, String> {
+        use std::collections::HashMap;
+        use std::os::unix::fs::MetadataExt;
+        let mut identities: HashMap<(u64, u64), (String, bool)> = HashMap::new();
+        let mut resources: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut target_device = None;
+        let writable = target.attachment.writable_head_id.is_some();
+        for device in &self.virtio_devices {
+            let guard = device.lock().unwrap();
+            let Some(block) = guard.as_any().downcast_ref::<devices::virtio::Block>() else {
+                continue;
+            };
+            if block.id() == &target.attachment.device_id {
+                if !block.is_empty_hotplug_slot() {
+                    return Err(format!(
+                        "EBUSY block '{}' is not an empty hotplug slot",
+                        block.id()
+                    ));
+                }
+                if block.is_read_only() == writable {
+                    return Err(format!(
+                        "EINVAL block '{}' read-only mode does not match hotplug attachment",
+                        block.id()
+                    ));
+                }
+                target_device = Some(Arc::clone(device));
+                continue;
+            }
+            if let Some(existing) = block.managed_attachment() {
+                if existing.attachment_id == target.attachment.attachment_id
+                    || existing.volume_id == target.attachment.volume_id
+                {
+                    return Err(format!(
+                        "EBUSY volume '{}' or attachment '{}' is already attached",
+                        target.attachment.volume_id, target.attachment.attachment_id
+                    ));
+                }
+                if let Some(existing_ids) = block.managed_backing_identities() {
+                    let existing_writable = existing.writable_head_id.is_some();
+                    for (index, (res_id, identity)) in
+                        existing.layers.iter().zip(existing_ids).enumerate()
+                    {
+                        let layer_writable = index == 0 && existing_writable;
+                        identities.insert(*identity, (res_id.clone(), layer_writable));
+                        resources.insert(res_id.clone(), *identity);
+                    }
+                }
+            }
+        }
+        let target_device = target_device.ok_or_else(|| {
+            format!(
+                "ENOENT hotplug block slot '{}' not found",
+                target.attachment.device_id
+            )
+        })?;
+        for (index, layer) in target.layers.iter().enumerate() {
+            let meta = layer
+                .file
+                .metadata()
+                .map_err(|error| format!("EIO {error}"))?;
+            let identity = (meta.dev(), meta.ino());
+            let layer_writable = index == 0 && writable;
+            if identities
+                .get(&identity)
+                .is_some_and(|prior| prior.0 != layer.resource_id || prior.1 || layer_writable)
+                || resources
+                    .insert(layer.resource_id.clone(), identity)
+                    .is_some_and(|prior| prior != identity)
+            {
+                return Err(
+                    "EINVAL hotplug block aliases a conflicting or writable backing image".into(),
+                );
+            }
+            identities.insert(identity, (layer.resource_id.clone(), layer_writable));
+        }
+        let mut guard = target_device.lock().unwrap();
+        let block = guard
+            .as_mut_any()
+            .downcast_mut::<devices::virtio::Block>()
+            .expect("hotplug slot changed device type");
+        let attached = target.attachment.clone();
+        block
+            .hotplug_attach_managed(target.attachment, target.layers, floor)
+            .map_err(|error| format!("EIO hotplug attach '{}': {error}", block.id()))?;
+        Ok(attached)
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "blk", not(feature = "tee")))]
+    pub(crate) fn hotplug_detach_block(
+        &self,
+        device_id: &str,
+        expected_attachment_id: &str,
+    ) -> std::result::Result<devices::virtio::block::managed::ManagedAttachment, String> {
+        for device in &self.virtio_devices {
+            let mut guard = device.lock().unwrap();
+            let Some(block) = guard.as_mut_any().downcast_mut::<devices::virtio::Block>() else {
+                continue;
+            };
+            if block.id() != device_id {
+                continue;
+            }
+            return block
+                .hotplug_detach_managed(expected_attachment_id)
+                .map_err(|error| format!("EIO hotplug detach '{device_id}': {error}"));
+        }
+        Err(format!("ENOENT hotplug block slot '{device_id}' not found"))
     }
 
     #[cfg(all(target_arch = "x86_64", feature = "blk", not(feature = "tee")))]
@@ -881,6 +997,9 @@ impl MMIODeviceManager {
         for device in &self.virtio_devices {
             let guard = device.lock().unwrap();
             if let Some(block) = guard.as_any().downcast_ref::<devices::virtio::Block>() {
+                if block.is_empty_hotplug_slot() {
+                    continue;
+                }
                 let identities = block
                     .managed_backing_identities()
                     .ok_or_else(|| refuse(format!("block '{}' is not managed", block.id())))?;
@@ -907,7 +1026,7 @@ impl MMIODeviceManager {
             let Some(block) = guard.as_any().downcast_ref::<devices::virtio::Block>() else {
                 continue;
             };
-            if block.is_read_only() {
+            if block.is_read_only() || block.is_empty_hotplug_slot() {
                 continue;
             }
             let target = requested.remove(block.id()).ok_or_else(|| {

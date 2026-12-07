@@ -130,6 +130,9 @@ pub fn verify_parked_block_binding(
     let (Some(source), Some(target)) = (expected.as_array(), actual.as_array()) else {
         return Err("malformed parked block binding".into());
     };
+    if source.len() == 2 && target.len() == 2 && source[0] == "hotplug-empty" && source == target {
+        return Ok(None);
+    }
     if source.len() == 6 && target.len() == 6 && source == target {
         return Ok(None);
     }
@@ -196,6 +199,14 @@ pub fn preflight_restore_writers<'a>(
     let mut writers = BTreeMap::new();
     for device in &resources.block.list {
         let block = device.lock().unwrap();
+        if block.is_empty_hotplug_slot() {
+            let wanted = expected
+                .remove(block.id())
+                .ok_or("target block is absent from the capture")?;
+            let found = json!(["hotplug-empty", block.is_read_only()]);
+            let _ = verify_parked_block_binding(&wanted, &found)?;
+            continue;
+        }
         let attachment = block
             .managed_attachment()
             .ok_or("unmanaged block in parked target")?;

@@ -238,6 +238,97 @@ pub unsafe extern "C" fn krun_attach_block_set_v1(
     KRUN_SUCCESS
 }
 
+#[repr(C)]
+pub struct KrunHotplugBlockSlotV1 {
+    size: u32,
+    version: u32,
+    device_id: *const c_char,
+    read_only: bool,
+    /// `usize::MAX` appends at the end; otherwise inserts at the exact index
+    /// (for StatePoint / Fork / Migration restores that must preserve MMIO order).
+    position: usize,
+}
+
+/// Install dormant zero-capacity hotplug block slots into a cold or restoring VM
+/// context after `krun_attach_block_set_v1`. Any slot whose `device_id` is already
+/// present in the block list is skipped.
+///
+/// # Safety
+/// The slot array and NUL-terminated `device_id` strings must remain readable
+/// until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn krun_add_hotplug_block_slots_v1(
+    ctx_id: u32,
+    slots: *const KrunHotplugBlockSlotV1,
+    count: usize,
+) -> i32 {
+    if count == 0 {
+        return KRUN_SUCCESS;
+    }
+    if slots.is_null() || count > MAX_DEVICES {
+        return -libc::EINVAL;
+    }
+    let slots = unsafe { std::slice::from_raw_parts(slots, count) };
+    let mut parsed = Vec::with_capacity(count);
+    let mut seen = HashSet::new();
+    for slot in slots {
+        if slot.size as usize != std::mem::size_of::<KrunHotplugBlockSlotV1>() || slot.version != 1
+        {
+            return -libc::EINVAL;
+        }
+        let device_id = match unsafe { identifier(slot.device_id) } {
+            Ok(id) => id,
+            Err(error) => {
+                set_last_error(format!("invalid hotplug block slot: {error}"));
+                return -libc::EINVAL;
+            }
+        };
+        if !seen.insert(device_id.clone()) {
+            return -libc::EINVAL;
+        }
+        parsed.push((device_id, slot.read_only, slot.position));
+    }
+    let mut contexts = CTX_MAP.lock().unwrap();
+    let Some(cfg) = contexts.get_mut(&ctx_id) else {
+        return -libc::ENOENT;
+    };
+    if cfg.managed_block_preparing
+        || !cfg.block_cfgs.is_empty()
+        || cfg.vmr.block.list.is_empty()
+        || cfg.snapshot_dir.is_some()
+    {
+        return -libc::EINVAL;
+    }
+    let existing: HashSet<String> = cfg
+        .vmr
+        .block
+        .list
+        .iter()
+        .map(|dev| dev.lock().unwrap().id().clone())
+        .collect();
+    for (device_id, read_only, position) in parsed {
+        if existing.contains(&device_id) {
+            continue;
+        }
+        if cfg.vmr.block.list.len() >= MAX_DEVICES {
+            return -libc::EINVAL;
+        }
+        let block = match Block::dormant_hotplug_slot(device_id, read_only) {
+            Ok(block) => Arc::new(Mutex::new(block)),
+            Err(error) => {
+                set_last_error(format!("create dormant hotplug block slot: {error}"));
+                return -error.raw_os_error().unwrap_or(libc::EINVAL);
+            }
+        };
+        if position == usize::MAX || position >= cfg.vmr.block.list.len() {
+            cfg.vmr.block.list.push_back(block);
+        } else {
+            cfg.vmr.block.list.insert(position, block);
+        }
+    }
+    KRUN_SUCCESS
+}
+
 /// Configure the physical floor before attaching this context's managed disks.
 #[unsafe(no_mangle)]
 pub extern "C" fn krun_set_managed_storage_floor_v1(ctx_id: u32, bytes: u64, percent: u64) -> i32 {

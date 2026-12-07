@@ -64,6 +64,35 @@ impl Vmm {
         self.mmio_device_manager.managed_block_inventory()
     }
 
+    pub fn hotplug_attach_managed_block(
+        &mut self,
+        target: ManagedBlockTarget,
+        floor: Option<devices::virtio::block::managed::StorageFloor>,
+    ) -> Result<ManagedAttachment, String> {
+        if !matches!(self.run_state, VmmRunState::Running)
+            || self.devices_quiesced
+            || self.deep_control_holds_vmm()
+        {
+            return Err("EBUSY live block hotplug requires a running unheld VMM".into());
+        }
+        self.mmio_device_manager.hotplug_attach_block(target, floor)
+    }
+
+    pub fn hotplug_detach_managed_block(
+        &mut self,
+        device_id: &str,
+        expected_attachment_id: &str,
+    ) -> Result<ManagedAttachment, String> {
+        if !matches!(self.run_state, VmmRunState::Running)
+            || self.devices_quiesced
+            || self.deep_control_holds_vmm()
+        {
+            return Err("EBUSY live block hotplug requires a running unheld VMM".into());
+        }
+        self.mmio_device_manager
+            .hotplug_detach_block(device_id, expected_attachment_id)
+    }
+
     pub fn pivot_managed_blocks_held(
         &mut self,
         targets: Vec<ManagedBlockTarget>,

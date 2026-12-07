@@ -334,6 +334,18 @@ int32_t krun_attach_block_set_v1(uint32_t ctx_id,
                                   const struct krun_managed_block_v1 *specs,
                                   size_t count);
 
+struct krun_hotplug_block_slot_v1 {
+    uint32_t size;
+    uint32_t version;
+    const char *device_id;
+    bool read_only;
+    size_t position;
+};
+
+int32_t krun_add_hotplug_block_slots_v1(uint32_t ctx_id,
+                                        const struct krun_hotplug_block_slot_v1 *slots,
+                                        size_t count);
+
 #if defined(__x86_64__)
 /* Supply the private Worker endpoint and the execution scope for held block
  * pivots. The UTF-8 JSON fields are socket, worker_uid, bundle_digest,

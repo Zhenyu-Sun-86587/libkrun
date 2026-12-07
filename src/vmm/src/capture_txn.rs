@@ -11,6 +11,8 @@ mod held;
 pub(crate) struct BlockInfo {
     capacity_bytes: u64,
     read_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) hotplug_slot: bool,
     managed_attachment: Option<ManagedAttachment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     managed_backing_identities: Option<Vec<(u64, u64)>>,
@@ -108,6 +110,7 @@ impl DeviceInfo {
             block: block.map(|b| BlockInfo {
                 capacity_bytes: b.capacity_bytes(),
                 read_only: b.is_read_only(),
+                hotplug_slot: b.is_hotplug_slot(),
                 managed_attachment: b.managed_attachment().cloned(),
                 managed_backing_identities: b
                     .managed_backing_identities()

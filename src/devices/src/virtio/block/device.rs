@@ -108,11 +108,23 @@ pub(crate) struct DiskProperties {
 /// writes and every other request hold it alone, so a format's metadata still
 /// has one writer.
 pub(crate) enum DiskBackend {
+    Empty,
     Sync(RwLock<SyncFormatAccess<Box<dyn DynStorage>>>),
     AsyncRaw {
         access: RwLock<SyncFormatAccess<Box<dyn DynStorage>>>,
         prepared_async: Box<Mutex<Option<AsyncIo>>>,
     },
+}
+
+fn empty_slot_io_error() -> io::Error {
+    #[cfg(unix)]
+    {
+        io::Error::from_raw_os_error(libc::EIO)
+    }
+    #[cfg(not(unix))]
+    {
+        io::Error::other("empty hotplug block slot")
+    }
 }
 
 impl DiskBackend {
@@ -123,7 +135,7 @@ impl DiskBackend {
     pub(crate) fn take_async_io(&self) -> Option<AsyncIo> {
         match self {
             Self::AsyncRaw { prepared_async, .. } => prepared_async.lock().unwrap().take(),
-            Self::Sync(_) => None,
+            Self::Empty | Self::Sync(_) => None,
         }
     }
 
@@ -135,6 +147,7 @@ impl DiskBackend {
 
     pub(crate) fn size(&self) -> u64 {
         match self {
+            Self::Empty => 0,
             Self::Sync(access) => access.read().unwrap().size(),
             Self::AsyncRaw { access, .. } => access.read().unwrap().size(),
         }
@@ -142,6 +155,7 @@ impl DiskBackend {
 
     pub(crate) fn readv(&self, buf: IoVectorMut<'_>, offset: u64) -> io::Result<()> {
         match self {
+            Self::Empty => Err(empty_slot_io_error()),
             Self::Sync(access) => access.read().unwrap().readv(buf, offset),
             Self::AsyncRaw { access, .. } => access.read().unwrap().readv(buf, offset),
         }
@@ -149,6 +163,7 @@ impl DiskBackend {
 
     pub(crate) fn writev(&self, buf: IoVector<'_>, offset: u64) -> io::Result<()> {
         match self {
+            Self::Empty => Err(empty_slot_io_error()),
             Self::Sync(access) => access.write().unwrap().writev(buf, offset),
             Self::AsyncRaw { access, .. } => access.write().unwrap().writev(buf, offset),
         }
@@ -156,6 +171,7 @@ impl DiskBackend {
 
     pub(crate) fn flush(&self) -> io::Result<()> {
         match self {
+            Self::Empty => Ok(()),
             Self::Sync(access) => access.write().unwrap().flush(),
             Self::AsyncRaw { access, .. } => access.write().unwrap().flush(),
         }
@@ -163,6 +179,7 @@ impl DiskBackend {
 
     pub(crate) fn sync(&self) -> io::Result<()> {
         match self {
+            Self::Empty => Ok(()),
             Self::Sync(access) => access.write().unwrap().sync(),
             Self::AsyncRaw { access, .. } => access.write().unwrap().sync(),
         }
@@ -173,6 +190,7 @@ impl DiskBackend {
     #[allow(clippy::readonly_write_lock)]
     fn grow(&self, bytes: u64) -> io::Result<()> {
         let access = match self {
+            Self::Empty => return Err(empty_slot_io_error()),
             Self::Sync(access) | Self::AsyncRaw { access, .. } => access,
         };
         let access = access.write().unwrap();
@@ -183,6 +201,7 @@ impl DiskBackend {
 
     pub(crate) fn write_zeroes(&self, offset: u64, length: u64) -> io::Result<()> {
         match self {
+            Self::Empty => Err(empty_slot_io_error()),
             Self::Sync(access) => access.write().unwrap().write_zeroes(offset, length),
             Self::AsyncRaw { access, .. } => access.write().unwrap().write_zeroes(offset, length),
         }
@@ -190,6 +209,7 @@ impl DiskBackend {
 
     pub(crate) fn discard_to_zero(&self, offset: u64, length: u64) -> io::Result<()> {
         match self {
+            Self::Empty => Err(empty_slot_io_error()),
             Self::Sync(access) => access.write().unwrap().discard_to_zero(offset, length),
             Self::AsyncRaw { access, .. } => {
                 access.write().unwrap().discard_to_zero(offset, length)
@@ -199,6 +219,7 @@ impl DiskBackend {
 
     pub(crate) fn discard_to_any(&self, offset: u64, length: u64) -> io::Result<()> {
         match self {
+            Self::Empty => Err(empty_slot_io_error()),
             Self::Sync(access) => access.write().unwrap().discard_to_any(offset, length),
             Self::AsyncRaw { access, .. } => access.write().unwrap().discard_to_any(offset, length),
         }
@@ -371,8 +392,8 @@ struct VirtioBlkTopology {
 
 #[derive(Copy, Clone, Debug, Default)]
 #[repr(C, packed)]
-struct VirtioBlkConfig {
-    capacity: u64,
+pub(super) struct VirtioBlkConfig {
+    pub(super) capacity: u64,
     size_max: u32,
     seg_max: u32,
     geometry: VirtioBlkGeometry,
@@ -396,9 +417,9 @@ unsafe impl ByteValued for VirtioBlkConfig {}
 pub struct Block {
     // Host file and properties.
     disk: Option<DiskProperties>,
-    cache_type: CacheType,
-    disk_image: Arc<DiskBackend>,
-    disk_image_id: Vec<u8>,
+    pub(super) cache_type: CacheType,
+    pub(super) disk_image: Arc<DiskBackend>,
+    pub(super) disk_image_id: Vec<u8>,
     direct_io: bool,
     sync_mode: SyncMode,
     io_engine: BlockIoEngine,
@@ -407,13 +428,13 @@ pub struct Block {
     /// A worker reclaimed by [`Self::quiesce_for_snapshot`] (stopped, drained):
     /// holds the virtqueue + disk so its state can be snapshotted/restored and
     /// the worker re-armed. `None` during normal running.
-    quiesced_worker: Option<BlockWorker>,
-    snapshot_error: Option<String>,
+    pub(super) quiesced_worker: Option<BlockWorker>,
+    pub(super) snapshot_error: Option<String>,
 
     // Virtio fields.
     pub(crate) avail_features: u64,
     pub(crate) acked_features: u64,
-    config: VirtioBlkConfig,
+    pub(super) config: VirtioBlkConfig,
 
     // Transport related fields.
     pub(crate) device_state: DeviceState,
@@ -421,6 +442,7 @@ pub struct Block {
     // Implementation specific fields.
     pub(crate) id: String,
     pub(crate) partuuid: Option<String>,
+    pub(crate) hotplug_slot: bool,
     #[cfg(target_os = "linux")]
     pub(crate) managed_disk: Option<super::managed::ManagedDiskState>,
 }
@@ -755,9 +777,58 @@ impl Block {
             worker_stopfd: EventFd::new(EFD_NONBLOCK)?,
             quiesced_worker: None,
             snapshot_error: None,
+            hotplug_slot: false,
             #[cfg(target_os = "linux")]
             managed_disk: None,
         })
+    }
+
+    pub(super) fn slot_image_id(id: &str) -> Vec<u8> {
+        let mut buf = vec![0u8; VIRTIO_BLK_ID_BYTES as usize];
+        let bytes = id.as_bytes();
+        let len = cmp::min(bytes.len(), buf.len());
+        buf[..len].copy_from_slice(&bytes[..len]);
+        buf
+    }
+
+    /// Create a dormant zero-capacity virtio-blk hotplug slot with no open host FDs.
+    pub fn dormant_hotplug_slot(id: String, read_only: bool) -> io::Result<Self> {
+        let disk_image = Arc::new(DiskBackend::Empty);
+        let disk_image_id = Self::slot_image_id(&id);
+        let disk_properties =
+            DiskProperties::new(disk_image.clone(), disk_image_id.clone(), CacheType::Writeback)?;
+        let mut block = Self::from_opened_disk(
+            id,
+            None,
+            CacheType::Writeback,
+            disk_image,
+            disk_image_id,
+            disk_properties,
+            4096,
+            read_only,
+            false,
+            SyncMode::Full,
+            BlockIoEngine::Sync,
+        )?;
+        block.hotplug_slot = true;
+        Ok(block)
+    }
+
+    /// Whether this block device can be live hot-attached / hot-detached.
+    pub fn is_hotplug_slot(&self) -> bool {
+        self.hotplug_slot
+    }
+
+    /// Whether this block device is a hotplug slot with no backing volume attached.
+    pub fn is_empty_hotplug_slot(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.hotplug_slot && self.managed_disk.is_none()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.hotplug_slot && self.config.capacity == 0
+        }
     }
 
     /// Provides the ID of this block device.
@@ -776,7 +847,7 @@ impl Block {
     /// Filesystem growth inside the guest is a separate, subsequent operation.
     pub fn grow(&mut self, bytes: u64) -> io::Result<()> {
         #[cfg(target_os = "linux")]
-        if self.managed_disk.is_some() {
+        if self.managed_disk.is_some() || self.is_empty_hotplug_slot() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "managed disk growth requires a Worker operation",
@@ -1016,7 +1087,7 @@ impl Block {
     /// snapshotted at a clean boundary (no in-flight I/O). Idempotent; no-op if
     /// not running. The device stays `Activated`; re-arm with
     /// [`Self::rearm_after_snapshot`].
-    fn quiesce_worker(&mut self) {
+    pub(super) fn quiesce_worker(&mut self) {
         if let Some(handle) = self.worker_thread.take() {
             let _ = self.worker_stopfd.write(1);
             match handle.join() {
@@ -1031,7 +1102,7 @@ impl Block {
 
     /// Re-arm a worker reclaimed by [`Self::quiesce_worker`], resuming I/O from
     /// the (possibly restored) virtqueue indices. No-op if not quiesced.
-    fn rearm_worker(&mut self) {
+    pub(super) fn rearm_worker(&mut self) {
         if let Some(worker) = self.quiesced_worker.take() {
             self.worker_thread = Some(worker.run());
         }

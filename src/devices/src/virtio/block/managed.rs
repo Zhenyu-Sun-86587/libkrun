@@ -6,6 +6,7 @@ use super::managed_storage::GuardedStorage;
 pub use super::managed_storage::StorageFloor;
 use super::range::{ManagedRange, RemoteStorage};
 use super::{Block, BlockIoEngine, CacheType, ImageType, SECTOR_SIZE, SyncMode};
+use crate::virtio::DeviceState;
 use imago::{DynStorage, FormatAccess, Storage, file::File as ImageFile, qcow2::Qcow2, raw::Raw};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -269,8 +270,149 @@ impl Block {
             SyncMode::Full,
             BlockIoEngine::Sync,
         )?;
+        block.hotplug_slot = state.attachment.role == "data"
+            || state.attachment.device_id.starts_with("hotplug-");
         block.managed_disk = Some(state);
         Ok(block)
+    }
+
+    /// Hot-attach a Worker-authorized managed volume into an empty dormant hotplug slot.
+    pub fn hotplug_attach_managed(
+        &mut self,
+        attachment: ManagedAttachment,
+        layers: Vec<ManagedLayer>,
+        floor: Option<StorageFloor>,
+    ) -> io::Result<()> {
+        if !self.is_empty_hotplug_slot() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("block '{}' is not an empty hotplug slot", self.id),
+            ));
+        }
+        if attachment.device_id != self.id || attachment.role != "data" {
+            return Err(invalid(
+                "hotplug attachment does not match target data slot",
+            ));
+        }
+        let writable = attachment.writable_head_id.is_some();
+        if self.is_read_only() == writable {
+            return Err(invalid(
+                "hotplug attachment access mode does not match slot",
+            ));
+        }
+        if !self.device_state.is_activated()
+            || self.quiesced_worker.is_some()
+            || self.snapshot_error.is_some()
+        {
+            return Err(io::Error::other(format!(
+                "block '{}' must be activated and running for live hotplug attach",
+                self.id
+            )));
+        }
+        let state = ManagedDiskState::prepare(attachment, &layers, floor)?;
+        let top = &layers[0];
+        let image_id = DiskProperties::build_disk_image_id(&top.file);
+        let (backend, _discard) = open_layers(layers, writable, floor)?;
+        if backend.size() != state.attachment.capacity_bytes {
+            return Err(invalid("block image capacity differs from the attachment"));
+        }
+        let disk = DiskProperties::new(backend.clone(), image_id.clone(), self.cache_type)?;
+        let sectors = disk.nsectors();
+
+        self.quiesce_worker();
+        if let Some(error) = self.snapshot_error.take() {
+            self.rearm_worker();
+            return Err(io::Error::other(error));
+        }
+        let Some(worker) = self.quiesced_worker.as_mut() else {
+            return Err(io::Error::other(format!(
+                "block '{}' worker could not be quiesced for hotplug attach",
+                self.id
+            )));
+        };
+        let _old_empty_disk = worker.replace_disk(disk);
+        self.disk_image = backend;
+        self.disk_image_id = image_id;
+        self.managed_disk = Some(state);
+        self.config.capacity = sectors;
+        self.rearm_worker();
+        if let DeviceState::Activated(_, ref interrupt) = self.device_state {
+            interrupt.signal_config_change();
+        }
+        Ok(())
+    }
+
+    /// Hot-detach the currently installed managed volume from a hotplug slot,
+    /// flushing buffered writes, closing all backing FDs, and shrinking capacity to 0.
+    pub fn hotplug_detach_managed(
+        &mut self,
+        expected_attachment_id: &str,
+    ) -> io::Result<ManagedAttachment> {
+        if !self.hotplug_slot {
+            return Err(invalid("block device is not a hotplug slot"));
+        }
+        let current = self.managed_disk.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "hotplug slot is already empty")
+        })?;
+        if current.attachment.attachment_id != expected_attachment_id {
+            return Err(invalid(
+                "hotplug detach attachment ID does not match installed disk",
+            ));
+        }
+        if !self.device_state.is_activated()
+            || self.quiesced_worker.is_some()
+            || self.snapshot_error.is_some()
+        {
+            return Err(io::Error::other(format!(
+                "block '{}' must be activated and running for live hotplug detach",
+                self.id
+            )));
+        }
+        self.quiesce_worker();
+        if let Some(error) = self.snapshot_error.take() {
+            self.rearm_worker();
+            return Err(io::Error::other(error));
+        }
+        if !self.is_read_only() && self.cache_type == CacheType::Writeback {
+            if let Err(error) = self.disk_image.flush() {
+                self.rearm_worker();
+                return Err(error);
+            }
+            if let Err(error) = self.disk_image.sync() {
+                self.rearm_worker();
+                return Err(error);
+            }
+        }
+        let empty_backend = Arc::new(DiskBackend::Empty);
+        let empty_id = Self::slot_image_id(&self.id);
+        let empty_disk =
+            DiskProperties::new(empty_backend.clone(), empty_id.clone(), self.cache_type)?;
+        let Some(worker) = self.quiesced_worker.as_mut() else {
+            return Err(io::Error::other(format!(
+                "block '{}' worker could not be quiesced for hotplug detach",
+                self.id
+            )));
+        };
+        let old_disk = worker.replace_disk(empty_disk);
+        self.disk_image = empty_backend;
+        self.disk_image_id = empty_id;
+        let old_state = self.managed_disk.take().expect("checked managed_disk above");
+        self.config.capacity = 0;
+        // Release every open host FD before signaling config change and returning.
+        drop(old_disk);
+        let ManagedDiskState {
+            attachment: removed,
+            writer,
+            ranges,
+            ..
+        } = old_state;
+        drop(writer);
+        drop(ranges);
+        self.rearm_worker();
+        if let DeviceState::Activated(_, ref interrupt) = self.device_state {
+            interrupt.signal_config_change();
+        }
+        Ok(removed)
     }
 
     pub fn managed_attachment(&self) -> Option<&ManagedAttachment> {
