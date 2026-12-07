@@ -250,8 +250,12 @@ impl NetWorker {
 
     fn process_rx_loop(&mut self, trigger: &str) {
         const MAX_RX_REARM_ITERS: usize = 16;
+        self.process_rx_loop_bounded(trigger, MAX_RX_REARM_ITERS);
+    }
+
+    fn process_rx_loop_bounded(&mut self, trigger: &str, max_rearm_iters: usize) {
         let mut consecutive_no_progress = 0usize;
-        for _ in 0..MAX_RX_REARM_ITERS {
+        for iter in 0..max_rearm_iters {
             if let Err(e) = self.rx_q.queue.disable_notification(&self.mem) {
                 error!("error disabling queue notifications: {e:?}");
             }
@@ -282,6 +286,13 @@ impl NetWorker {
                         log::warn!(
                             "rx queue made no progress despite pending avail entries ({trigger})"
                         );
+                        break;
+                    }
+                    if iter + 1 == max_rearm_iters {
+                        // Yield back to epoll so stop/quiesce/TX remain fair, while
+                        // self-signaling rx_q.event so the pending valid buffers are
+                        // never stranded without a guest kick.
+                        let _ = self.rx_q.event.write(1);
                         break;
                     }
                     continue;
@@ -944,5 +955,49 @@ mod tests {
             interrupt.status().load(std::sync::atomic::Ordering::SeqCst),
             0
         );
+    }
+
+    #[test]
+    fn rx_quota_boundary_rekicks_event_without_losing_wakeup() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let rx = VirtQueue::new(GuestAddress(0x1000), &mem, 8);
+        let tx = VirtQueue::new(GuestAddress(0x4000), &mem, 8);
+        let rx_event = Arc::new(EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap());
+        let rx_q = {
+            let mut q = rx.create_queue();
+            q.set_event_idx(true);
+            DeviceQueue::new(q, rx_event.clone())
+        };
+        let tx_q = DeviceQueue::new(
+            tx.create_queue(),
+            Arc::new(EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap()),
+        );
+        let (ours, _peer) =
+            socket2::Socket::pair(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        let interrupt =
+            InterruptTransport::new(DummyIrqChip::new().into(), "net RX quota test".into())
+                .unwrap();
+        let mut worker = NetWorker::new(
+            rx_q,
+            tx_q,
+            interrupt,
+            mem.clone(),
+            0,
+            VirtioNetBackend::UnixstreamFd(ours.into_raw_fd()),
+            EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
+        )
+        .unwrap();
+
+        // Simulate hitting max_rearm_iters=1 while avail_idx != next_avail (first
+        // no-progress observation, consecutive_no_progress == 1): loop must yield
+        // and self-kick rx_q.event so epoll re-enters RX without losing wakeup.
+        rx.avail.ring[0].set(99);
+        rx.avail.idx.set(1);
+        worker.rx_frame_buf[..VNET_HDR_LEN + 8].fill(0x77);
+        worker.rx_frame_buf_len = VNET_HDR_LEN + 8;
+        worker.rx_has_deferred_frame = true;
+
+        worker.process_rx_loop_bounded("quota-test", 1);
+        assert_eq!(rx_event.read().unwrap(), 1);
     }
 }
